@@ -175,4 +175,5 @@ a.out.*
 *.profdata
 *.gguf
 *.exe
+!/lowend/calibration/*.bin
 
