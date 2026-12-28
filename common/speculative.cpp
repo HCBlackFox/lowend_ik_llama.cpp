@@ -13,11 +13,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <random>
 #include <sstream>
 #include <unordered_map>
 
@@ -257,6 +259,7 @@ struct mtp_last_embd {
     float prob = 0.0f;
     int   last_id = -1;
     int   logits_idx = -1;
+    common_speculative_token_dist dist;
 };
 
 struct common_speculative_state_mtp : public common_speculative_state {
@@ -281,11 +284,366 @@ struct common_speculative_state_mtp : public common_speculative_state {
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
 
+    // Optional MTP Top-K Oracle Probe (GGML_MTP_ORACLE=1)
+    llama_token oracle_top[4] = { -1, -1, -1, -1 };
+    float       oracle_p[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
+    bool        oracle_valid  = false;
+    int         oracle_short_width = 0;
+    int64_t     oracle_outside = 0;
+    int64_t     oracle_rounds = 0;
+    int64_t     oracle_hit[4] = { 0, 0, 0, 0 }; // hit at exact rank 0..3
+    int64_t     oracle_fork_rounds = 0;
+    int64_t     oracle_fork_hit[4] = { 0, 0, 0, 0 };
+    int64_t     oracle_sum_acc_orig = 0;
+
+    static bool oracle_enabled() {
+        static int v = -1;
+        if (v < 0) {
+            const char * e = std::getenv("GGML_MTP_ORACLE");
+            v = (e && std::atoi(e) != 0) ? 1 : 0;
+        }
+        return v != 0;
+    }
+
+    void oracle_capture(int32_t logits_idx) {
+        if (!oracle_enabled()) return;
+        oracle_valid = false;
+        if (logits_idx < 0) return;
+        const float * logits = llama_get_logits_ith(ctx_mtp, logits_idx);
+        if (!logits) return;
+        // v4 stores packed rows at full stride. Only the computed prefix is valid.
+        const llama_model * model = llama_get_model(ctx_mtp);
+        const int n_vocab = llama_get_logits_n_vocab(ctx_mtp);
+        const int full = llama_n_vocab(model);
+        const int32_t * map = llama_model_mtp_vocab_map(model);
+        if (n_vocab < 4 || n_vocab > full) return;
+        if (n_vocab == full) {
+            map = nullptr;
+        } else if (!map || n_vocab != llama_model_mtp_vocab_size(model)) {
+            return;
+        }
+        oracle_short_width = map ? n_vocab : 0;
+        float best_v[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+        int   best_i[4] = { -1, -1, -1, -1 };
+        for (int j = 0; j < n_vocab; ++j) {
+            float v = logits[j];
+            if (v > best_v[3]) {
+                int p = 3;
+                while (p > 0 && v > best_v[p - 1]) {
+                    best_v[p] = best_v[p - 1];
+                    best_i[p] = best_i[p - 1];
+                    --p;
+                }
+                best_v[p] = v;
+                best_i[p] = j;
+            }
+        }
+        float mx = best_v[0];
+        double sum = 0.0;
+        for (int j = 0; j < n_vocab; ++j) {
+            if (logits[j] > mx - 30.0f) sum += std::exp((double)(logits[j] - mx));
+        }
+        for (int r = 0; r < 4; ++r) {
+            oracle_top[r] = (map && best_i[r] >= 0) ? map[best_i[r]] : best_i[r];
+            oracle_p[r]   = (best_i[r] >= 0 && sum > 0.0) ? (float)(std::exp((double)(best_v[r] - mx)) / sum) : 0.0f;
+        }
+        oracle_valid = true;
+    }
+
+    void oracle_check(llama_token tgt_tok, int n_accepted) {
+        if (!oracle_enabled() || !oracle_valid) return;
+        oracle_valid = false;
+        if (oracle_short_width > 0) {
+            // The v4 MTP vocabulary map is sorted once at model load.
+            const llama_model * model = llama_get_model(ctx_mtp);
+            const int32_t * map = llama_model_mtp_vocab_map(model);
+            if (!map || llama_model_mtp_vocab_size(model) != oracle_short_width) return;
+            int lo = 0, hi = oracle_short_width;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo) / 2;
+                if (map[mid] < tgt_tok) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == oracle_short_width || map[lo] != tgt_tok) ++oracle_outside;
+        }
+        oracle_rounds++;
+        oracle_sum_acc_orig += n_accepted;
+        const bool is_fork = (oracle_p[0] < 0.85f && oracle_p[1] >= 0.08f);
+        if (is_fork) oracle_fork_rounds++;
+        for (int r = 0; r < 4; ++r) {
+            if (tgt_tok == oracle_top[r]) {
+                oracle_hit[r]++;
+                if (is_fork) oracle_fork_hit[r]++;
+                break;
+            }
+        }
+    }
+
+    void oracle_print() const {
+        if (!oracle_enabled() || oracle_rounds == 0) return;
+        const double R = (double)oracle_rounds;
+        const double h1 = oracle_hit[0] / R;
+        const double h2 = (oracle_hit[0] + oracle_hit[1]) / R;
+        const double h3 = (oracle_hit[0] + oracle_hit[1] + oracle_hit[2]) / R;
+        const double h4 = (oracle_hit[0] + oracle_hit[1] + oracle_hit[2] + oracle_hit[3]) / R;
+        const int64_t misses = oracle_rounds - oracle_hit[0];
+        fprintf(stderr, "MTP first target token outside draft vocabulary: %lld/%lld (%.2f%% of rounds, %.2f%% of top-1 misses)\n",
+                (long long)oracle_outside, (long long)oracle_rounds,
+                100.0 * oracle_outside / R, misses > 0 ? 100.0 * oracle_outside / misses : 0.0);
+        fprintf(stderr,
+            "\n=== MTP TOP-K ORACLE (%lld rounds, avg_acc_orig=%.2f, tok/rnd=%.2f) ===\n"
+            "  Top-1 hit: %lld (%.2f%%)\n"
+            "  Top-2 hit: %lld (%.2f%%) [+%lld misses caught = %.1f%% of misses]\n"
+            "  Top-3 hit: %lld (%.2f%%) [+%lld more]\n"
+            "  Top-4 hit: %lld (%.2f%%) [+%lld more]\n"
+            "  Adaptive fork (p1<0.85 & p2>=0.08): %lld/%lld rounds (%.1f%%) | rank2 catches %lld (%.1f%% of all misses)\n",
+            (long long)oracle_rounds, (double)oracle_sum_acc_orig / R, 1.0 + (double)oracle_sum_acc_orig / R,
+            (long long)oracle_hit[0], 100.0 * h1,
+            (long long)(oracle_hit[0] + oracle_hit[1]), 100.0 * h2,
+            (long long)oracle_hit[1], misses > 0 ? 100.0 * oracle_hit[1] / misses : 0.0,
+            (long long)(oracle_hit[0] + oracle_hit[1] + oracle_hit[2]), 100.0 * h3, (long long)oracle_hit[2],
+            (long long)(oracle_hit[0] + oracle_hit[1] + oracle_hit[2] + oracle_hit[3]), 100.0 * h4, (long long)oracle_hit[3],
+            (long long)oracle_fork_rounds, (long long)oracle_rounds, 100.0 * oracle_fork_rounds / R,
+            (long long)oracle_fork_hit[1], misses > 0 ? 100.0 * oracle_fork_hit[1] / misses : 0.0);
+    }
+
+    // Probabilistic MTP (100% lossless Leviathan/Chen rejection sampling at temp > 0)
+    static constexpr uint32_t PROB_SEED_XOR = 0x517cc1b7U;
+    bool    prob_active   = false;
+    float   prob_temp     = 0.0f;
+    int32_t prob_top_k    = 0;
+    float   prob_top_p    = 1.0f;
+    float   prob_min_p    = 0.0f;
+    uint32_t prob_seed    = LLAMA_DEFAULT_SEED;
+    bool    prob_rng_init = false;
+    std::mt19937 prob_rng;
+    std::vector<common_speculative_token_dist> proposal_dists;
+
+    static int prob_mode_enabled() {
+        static int v = -1;
+        if (v < 0) {
+            const char * e = std::getenv("GGML_MTP_PROB");
+            v = (e != nullptr) ? std::atoi(e) : 1; // 1=enabled at temp > 0, 0=legacy exact-match
+        }
+        return v;
+    }
+
+    static float prob_pmin_override() {
+        static float v = -2.0f;
+        if (v < -1.5f) {
+            const char * e = std::getenv("GGML_MTP_PROB_PMIN");
+            v = (e != nullptr && e[0] != '\0') ? (float) std::atof(e) : -1.0f;
+        }
+        return v;
+    }
+
+    static float prob_pmin_scale() {
+        static float v = -1.0f;
+        if (v < 0.0f) {
+            const char * e = std::getenv("GGML_MTP_PROB_PMIN_SCALE");
+            float x = (e != nullptr && e[0] != '\0') ? (float) std::atof(e) : 1.00f;
+            v = (x >= 0.0f && x <= 1.0f) ? x : 1.00f;
+        }
+        return v;
+    }
+
+    static float prob_temp_scale() {
+        static float v = -1.0f;
+        if (v < 0.0f) {
+            const char * e = std::getenv("GGML_MTP_PROB_TEMP_SCALE");
+            float x = (e != nullptr && e[0] != '\0') ? (float) std::atof(e) : 1.0f;
+            v = (x > 0.05f && x <= 4.0f) ? x : 1.0f;
+        }
+        return v;
+    }
+
+    void set_sampling(const common_params_sampling * sampling) {
+        const bool want = prob_mode_enabled() != 0 &&
+                          sampling != nullptr &&
+                          sampling->temp > 0.0f &&
+                          sampling->mirostat == 0 &&
+                          sampling->adaptive_target < 0.0f;
+        prob_active = want;
+        if (!want) {
+            return;
+        }
+        prob_temp  = sampling->temp;
+        prob_top_k = sampling->top_k;
+        prob_top_p = sampling->top_p;
+        prob_min_p = sampling->min_p;
+        const uint32_t new_seed = sampling->seed;
+        if (!prob_rng_init || new_seed != prob_seed) {
+            prob_seed = new_seed;
+            const uint32_t resolved = (prob_seed == LLAMA_DEFAULT_SEED)
+                ? (std::random_device{}() ^ PROB_SEED_XOR)
+                : (prob_seed ^ PROB_SEED_XOR);
+            prob_rng.seed(resolved);
+            prob_rng_init = true;
+        }
+    }
+
+    // MoE-Survival online calibration state (GGML_MTP_SURVIVAL=1)
+    float  surv_ema          = 0.85f;
+    float  surv_last_pred    = 0.0f;
+    int    surv_last_drafted = 0;
+
+    static int survival_enabled() {
+        static int v = -1;
+        if (v < 0) {
+            const char * e = std::getenv("GGML_MTP_SURVIVAL");
+            v = (e != nullptr) ? std::atoi(e) : 0;
+        }
+        return v;
+    }
+
+    static float survival_floor() {
+        static float v = -1.0f;
+        if (v < 0.0f) {
+            const char * e = std::getenv("GGML_MTP_SURV_FLOOR");
+            float x = (e != nullptr && e[0] != '\0') ? (float) std::atof(e) : 0.38f;
+            v = (x >= 0.0f && x <= 0.99f) ? x : 0.38f;
+        }
+        return v;
+    }
+
+    static int dyn_d2t_mode() {
+        static int v = -1;
+        if (v < 0) {
+            const char * e = std::getenv("GGML_MTP_DYN_D2T");
+            v = (e != nullptr) ? std::atoi(e) : 0;
+        }
+        return v;
+    }
+
+    llama_token sample_prob_from_logits(
+            int32_t logits_idx,
+            float * out_conf,
+            common_speculative_token_dist & out_dist) {
+        out_dist.ids.clear();
+        out_dist.probs.clear();
+
+        const float * logits = llama_get_logits_ith(ctx_mtp, logits_idx);
+        const llama_model * model = llama_get_model(ctx_mtp);
+        const int n_vocab_full = llama_n_vocab(model);
+        const int n_logits     = llama_get_logits_n_vocab(ctx_mtp);
+        const int32_t * mtp_vmap = llama_model_mtp_vocab_map(model);
+        const int n_mtp_short    = llama_model_mtp_vocab_size(model);
+        const bool use_short     = (mtp_vmap != nullptr && n_mtp_short > 0 && n_logits > 0 && n_logits <= n_mtp_short);
+        const int n_vocab        = use_short ? n_logits : n_vocab_full;
+
+        const int K_req = (prob_top_k > 0) ? std::min<int>(prob_top_k, 128) : 64;
+        const int K = std::max(1, std::min(K_req, n_vocab));
+
+        float top_v[128];
+        int   top_i[128];
+        for (int j = 0; j < K; ++j) {
+            top_v[j] = -1e30f;
+            top_i[j] = 0;
+        }
+        for (int j = 0; j < n_vocab; ++j) {
+            const float v = logits[j];
+            if (v > top_v[K - 1]) {
+                int pos = K - 1;
+                while (pos > 0 && v > top_v[pos - 1]) {
+                    top_v[pos] = top_v[pos - 1];
+                    top_i[pos] = top_i[pos - 1];
+                    --pos;
+                }
+                top_v[pos] = v;
+                top_i[pos] = j;
+            }
+        }
+
+        const float max_v = top_v[0];
+        const float t_scale = prob_temp_scale();
+        // Compute unscaled top-1 confidence so draft temperature calibration does NOT inflate draft length
+        if (out_conf) {
+            const float inv_t_base = 1.0f / std::max(1e-4f, prob_temp);
+            float base_sum = 0.0f;
+            for (int j = 0; j < K; ++j) {
+                const float diff = (top_v[j] - max_v) * inv_t_base;
+                if (diff > -40.0f) base_sum += std::exp(diff);
+            }
+            *out_conf = base_sum > 0.0f ? (1.0f / base_sum) : 1.0f;
+        }
+
+        const float inv_t = 1.0f / std::max(1e-4f, prob_temp * t_scale);
+        float w[128];
+        float sum_w = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const float diff = (top_v[j] - max_v) * inv_t;
+            w[j] = (diff > -40.0f) ? std::exp(diff) : 0.0f;
+            sum_w += w[j];
+        }
+        if (sum_w <= 0.0f) {
+            w[0] = 1.0f;
+            sum_w = 1.0f;
+        }
+        const float inv_sum = 1.0f / sum_w;
+        for (int j = 0; j < K; ++j) {
+            w[j] *= inv_sum;
+        }
+
+        int n_keep = K;
+        if (prob_min_p > 0.0f && prob_min_p < 1.0f) {
+            const float thresh = prob_min_p * w[0];
+            while (n_keep > 1 && w[n_keep - 1] < thresh) {
+                --n_keep;
+            }
+        }
+        if (prob_top_p > 0.0f && prob_top_p < 1.0f) {
+            float cum = 0.0f;
+            int cut = n_keep;
+            for (int j = 0; j < n_keep; ++j) {
+                cum += w[j];
+                if (cum >= prob_top_p) {
+                    cut = j + 1;
+                    break;
+                }
+            }
+            n_keep = std::max(1, cut);
+        }
+
+        float keep_sum = 0.0f;
+        for (int j = 0; j < n_keep; ++j) {
+            keep_sum += w[j];
+        }
+        const float inv_keep = keep_sum > 0.0f ? (1.0f / keep_sum) : 1.0f;
+        out_dist.ids.resize(n_keep);
+        out_dist.probs.resize(n_keep);
+        for (int j = 0; j < n_keep; ++j) {
+            out_dist.ids[j]   = use_short ? (llama_token) mtp_vmap[top_i[j]] : (llama_token) top_i[j];
+            out_dist.probs[j] = w[j] * inv_keep;
+        }
+
+        std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+        const float u = udist(prob_rng);
+        float cdf = 0.0f;
+        int chosen = n_keep - 1;
+        for (int j = 0; j < n_keep; ++j) {
+            cdf += out_dist.probs[j];
+            if (u <= cdf) {
+                chosen = j;
+                break;
+            }
+        }
+        return out_dist.ids[chosen];
+    }
+
     void sample_pending(llama_seq_id seq_id = -1, bool need_prob = true) {
         for (auto & [id, last] : draft_cache_by_seq) {
             if (last.logits_idx >= 0) {
-                last.last_id = common_sampler_sample_speculative(nullptr, ctx_mtp, last.logits_idx,
-                        id != seq_id || need_prob ? &last.prob : nullptr);
+                if (id == seq_id || seq_id < 0) {
+                    oracle_capture(last.logits_idx);
+                }
+                if (prob_active && (id == seq_id || seq_id < 0)) {
+                    last.last_id = sample_prob_from_logits(last.logits_idx, &last.prob, last.dist);
+                } else {
+                    last.dist.ids.clear();
+                    last.dist.probs.clear();
+                    last.last_id = common_sampler_sample_speculative(nullptr, ctx_mtp, last.logits_idx,
+                            id != seq_id || need_prob ? &last.prob : nullptr);
+                }
                 last.logits_idx = -1;
             }
         }
@@ -320,6 +678,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
     }
 
     ~common_speculative_state_mtp() override {
+        oracle_print();
         common_sampler_free(smpl);
         if (ctx_mtp) {
             llama_free(ctx_mtp);
@@ -330,6 +689,11 @@ struct common_speculative_state_mtp : public common_speculative_state {
         GGML_UNUSED(prompt);
         target_hidden_by_seq.clear();
         draft_cache_by_seq.clear();
+        proposal_dists.clear();
+        prob_rng_init = false;
+        surv_ema = 0.85f;
+        surv_last_pred = 0.0f;
+        surv_last_drafted = 0;
     }
 
     void draft(
@@ -395,7 +759,12 @@ struct common_speculative_state_mtp : public common_speculative_state {
     }
 
     void accept(uint16_t n_accepted) override {
-        GGML_UNUSED(n_accepted);
+        if (survival_enabled() != 0 && surv_last_drafted > 0 && surv_last_pred > 0.15f) {
+            const float obs_ratio = std::clamp((float) n_accepted / surv_last_pred, 0.35f, 1.35f);
+            surv_ema = std::clamp(0.92f * surv_ema + 0.08f * (surv_ema * obs_ratio), 0.55f, 1.15f);
+        }
+        surv_last_drafted = 0;
+        surv_last_pred = 0.0f;
     }
 };
 
@@ -2000,6 +2369,9 @@ common_speculative_draft_result common_speculative_draft_ex(
     }
 
     if (common_speculative_has_type(spec, COMMON_SPECULATIVE_TYPE_MTP)) {
+        if (auto * mtp_state = common_speculative_get_mtp_state(spec); mtp_state != nullptr) {
+            mtp_state->set_sampling(sampling);
+        }
         if (!common_speculative_ensure_sequence_hidden(spec, ctx, draft_seq_id, draft_base_pos - 1)) {
             LOG_ERR("%s: seq_id=%d MTP hidden state is empty during speculation\n",
                     __func__, (int) draft_seq_id);
@@ -2023,6 +2395,11 @@ common_speculative_draft_result common_speculative_draft_ex(
             spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
         if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
             result.proposal_dists = dflash_state->proposal_dists;
+        }
+    } else if (spec != nullptr && spec->curr_impl != nullptr &&
+            spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_MTP) {
+        if (auto * mtp_state = common_speculative_get_mtp_state(spec); mtp_state != nullptr && !mtp_state->proposal_dists.empty()) {
+            result.proposal_dists = mtp_state->proposal_dists;
         }
     }
 
@@ -2069,8 +2446,8 @@ void common_speculative_reset_draft_offload_defaults(gpt_params & params) {
 void common_speculative_apply_draft_threads(const common_params_speculative & spec, gpt_params & out) {
     if (spec.n_threads > 0) {
         out.n_threads = spec.n_threads;
-        if (spec.n_threads_batch <= 0) {
-            out.n_threads_batch = spec.n_threads; // follow -td
+        if (spec.n_threads_batch <= 0 && out.n_threads_batch <= 0) {
+            out.n_threads_batch = spec.n_threads; // follow -td only if -tb was not set
         }
     }
     if (spec.n_threads_batch > 0) {
@@ -2817,6 +3194,9 @@ bool common_speculative_commit(
     std::vector<float> mtp_hidden_state_pre;
 
     common_speculative_accept(spec, n_accepted);
+    if (auto * mtp_st = common_speculative_get_mtp_state(spec)) {
+        mtp_st->oracle_check(ids[0], n_accepted);
+    }
 
     if (common_speculative_has_target_features(spec) &&
             any_rejected &&
@@ -2981,12 +3361,16 @@ static void mtp_invalidate_cached_draft(common_speculative_state_mtp & state, ll
 
     it->second.last_id = -1;
     it->second.logits_idx = -1;
+    it->second.dist.ids.clear();
+    it->second.dist.probs.clear();
 }
 
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state) {
     for (auto & entry : state.draft_cache_by_seq) {
         entry.second.last_id = -1;
         entry.second.logits_idx = -1;
+        entry.second.dist.ids.clear();
+        entry.second.dist.probs.clear();
     }
 }
 
@@ -3389,6 +3773,10 @@ std::vector<llama_token> mtp_speculative_gen_draft(
 
     llama_tokens drafts;
     drafts.reserve(n_draft);
+    state.proposal_dists.clear();
+    if (state.prob_active) {
+        state.proposal_dists.reserve(n_draft);
+    }
 
     if (!smpl) return drafts;
 
@@ -3417,22 +3805,185 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     llama_set_mtp_n_heads(ctx, n_mtp_heads);
     llama_set_mtp_op_type(ctx, MTP_OP_DRAFT_GEN);
 
+    static const int evict_enabled = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT");
+        return (e != nullptr) ? std::atoi(e) : 0; // 0=off, 1=legacy EVICT, 2=Routing-the-Speculation E-aware + k*=0 skip
+    }();
+    static const float evict_step = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT_STEP");
+        float v = (e != nullptr) ? (float) std::atof(e) : 0.24f;
+        return v > 0.01f ? v : 0.24f;
+    }();
+    static const float evict_cal = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT_CAL");
+        float def = (evict_enabled >= 2) ? 1.8f : 1.0f;
+        float v = (e != nullptr) ? (float) std::atof(e) : def;
+        return v > 0.05f ? v : def;
+    }();
+    // Routing the Speculation (arXiv:2612.32635): distinct-expert-union cost model
+    // C(L) = (1 - c_e) + c_e * (E(L) / E(0)) + c_d * L + wave_penalty(L >= 6)
+    static const float evict_ce = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT_CE");
+        float v = (e != nullptr) ? (float) std::atof(e) : 0.34f;
+        return (v >= 0.0f && v <= 0.95f) ? v : 0.34f;
+    }();
+    static const float evict_cd = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT_CD");
+        float v = (e != nullptr) ? (float) std::atof(e) : 0.045f;
+        return (v >= 0.0f && v <= 0.50f) ? v : 0.045f;
+    }();
+    static const float evict_reuse = []() {
+        const char * e = std::getenv("GGML_SPEC_EVICT_REUSE");
+        float v = (e != nullptr) ? (float) std::atof(e) : 0.46f;
+        return (v >= 0.0f && v <= 0.95f) ? v : 0.46f;
+    }();
+    static const int evict_d_cap = []() {
+        const char * ep = std::getenv("GGML_EXFOLD_PATH");
+        if (!ep || ep[0] == '\0') return 0;
+        const char * ed = std::getenv("GGML_EXFOLD_D_TG");
+        return (ed && ed[0] != '\0') ? std::atoi(ed) : 0;
+    }();
+    static const int evict_p_tg = []() {
+        const char * ep = std::getenv("GGML_EXFOLD_PATH");
+        if (!ep || ep[0] == '\0') return 8;
+        const char * ept = std::getenv("GGML_EXFOLD_P_TG");
+        int v = (ept && ept[0] != '\0') ? std::atoi(ept) : 8;
+        return (v > 0 && v < 8) ? v : 8;
+    }();
+    auto evict_cost = [&](int L) -> float {
+        if (evict_enabled >= 2) {
+            if (L <= 0) return 1.0f;
+            const float e0 = (float)evict_p_tg;
+            const float eff_toks = 1.0f + (1.0f - evict_reuse) * (float)L;
+            float e_uniq = 256.0f * (1.0f - std::pow(1.0f - e0 / 256.0f, eff_toks));
+            if (evict_d_cap > 0 && e_uniq > (float)evict_d_cap) {
+                e_uniq = (float)evict_d_cap;
+            }
+            float c = (1.0f - evict_ce) + evict_ce * (e_uniq / e0) + evict_cd * (float)L;
+            // IQ3_S_R4 nrc_y >= 7 wave-tiling boundary penalty
+            if (L + 1 >= 7) {
+                c += 0.06f;
+            }
+            return c;
+        }
+        float c = 1.0f;
+        float m = evict_step;
+        for (int k = 1; k <= L; ++k) {
+            c += m;
+            m *= 0.93f;
+        }
+        if (L > 1) {
+            c += (float)(L - 1) * 0.03f;
+        }
+        return c;
+    };
+    auto evict_cal_p = [&](float p) -> float {
+        if (p <= 0.0f) return 0.0f;
+        if (p >= 1.0f) return 1.0f;
+        return (evict_cal == 1.0f) ? p : std::pow(p, evict_cal);
+    };
+
+    const bool use_survival = (common_speculative_state_mtp::survival_enabled() != 0);
+    const float surv_floor  = common_speculative_state_mtp::survival_floor();
+    const int d2t_mode      = common_speculative_state_mtp::dyn_d2t_mode();
+    auto surv_cost = [&](int L) -> float {
+        if (L <= 0) return 1.0f;
+        const float e0 = (float)evict_p_tg;
+        const float eff_toks = 1.0f + (1.0f - evict_reuse) * (float)L;
+        float e_uniq = 256.0f * (1.0f - std::pow(1.0f - e0 / 256.0f, eff_toks));
+        if (evict_d_cap > 0 && e_uniq > (float)evict_d_cap) {
+            e_uniq = (float)evict_d_cap;
+        }
+        // Dynamic-d2t trims continuation MTP cost c_d (~40% cheaper per extra draft step)
+        const float cd_eff = (d2t_mode > 0) ? (evict_cd * 0.65f) : evict_cd;
+        float c = (1.0f - evict_ce) + evict_ce * (e_uniq / e0) + cd_eff * (float)L;
+        if (L + 1 >= 7) c += 0.06f;
+        return c;
+    };
+
     float prob;
-    auto prob_ptr = n_draft > 1 && p_min > 0 ? &prob : nullptr;
+    auto prob_ptr = (evict_enabled || use_survival || (n_draft > 1 && p_min > 0)) ? &prob : nullptr;
+
+    static const int dyn_base = []() {
+        const char * e = std::getenv("GGML_MTP_DYN_BASE");
+        return (e != nullptr) ? std::atoi(e) : 0;
+    }();
+    static const float dyn_p = []() {
+        const char * e = std::getenv("GGML_MTP_DYN_P");
+        return (e != nullptr) ? (float) std::atof(e) : 0.92f;
+    }();
+    auto step_p_min = [&](int step_idx) -> float {
+        const float base = (dyn_base > 0 && step_idx >= dyn_base) ? std::max(p_min, dyn_p) : p_min;
+        if (state.prob_active) {
+            const float ov = common_speculative_state_mtp::prob_pmin_override();
+            if (ov >= 0.0f) return ov;
+            return base * common_speculative_state_mtp::prob_pmin_scale();
+        }
+        return base;
+    };
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
 
+    float evict_p_cum = 1.0f;
+    float evict_exp_tok = 1.0f;
+    float evict_best_u = 1.0f;
+    float surv_p_cum = 1.0f;
+    float surv_exp_acc = 0.0f;
+    float surv_best_u = 1.0f;
+    float prev_step_prob = 0.0f;
+
     auto & last = mtp_get_last_embd(state, seq_id);
     state.sample_pending(seq_id, prob_ptr != nullptr);
     int i0 = 0;
+    if (last.last_id >= 0 && state.prob_active && last.dist.ids.empty()) {
+        last.last_id = -1;
+    }
     if (last.last_id >= 0) {
-        if (prob_ptr && last.prob < p_min) {
+        prev_step_prob = last.prob;
+        if (use_survival) {
+            const float a0 = std::clamp(state.surv_ema * last.prob, 0.0f, 1.0f);
+            surv_p_cum   = a0;
+            surv_exp_acc = a0;
+            surv_best_u  = (1.0f + surv_exp_acc) / surv_cost(1);
+            // Stop after cheap cached token 0 if survival is already below floor or L=2 cannot improve utility
+            if (n_draft > 1 && (surv_p_cum < surv_floor ||
+                (1.0f + surv_exp_acc + surv_p_cum) / surv_cost(2) <= surv_best_u)) {
+                n_draft = 1;
+            }
+        } else if (evict_enabled) {
+            const float cp = evict_cal_p(last.prob);
+            evict_p_cum = cp;
+            evict_exp_tok = 1.0f + cp;
+            evict_best_u = evict_exp_tok / evict_cost(1);
+            // Routing the Speculation / Cascade k*=0 skip: during high-entropy spikes where even
+            // 1 draft token lowers expected tok/s below L=0 (u < 1.0), skip drafting entirely!
+            if (evict_enabled >= 2 && evict_best_u < 1.0f &&
+                (evict_exp_tok + evict_p_cum) / evict_cost(2) < 1.0f) {
+                last.last_id = -1;
+                last.dist.ids.clear();
+                last.dist.probs.clear();
+                llama_batch_free(mtp_batch);
+                llama_set_mtp_step_idx(ctx, 0);
+                llama_set_mtp_n_heads(ctx, 0);
+                llama_set_mtp_op_type(ctx, MTP_OP_NONE);
+                return drafts;
+            }
+            // If even a 100%-certain next token cannot raise utility above L=1, skip further drafting.
+            if (n_draft > 1 && (evict_exp_tok + evict_p_cum) / evict_cost(2) <= evict_best_u) {
+                n_draft = 1;
+            }
+        } else if (prob_ptr && last.prob < step_p_min(0)) {
             n_draft = 1;
         }
         current_input_id = last.last_id;
         last.last_id = -1;
         drafts.push_back(current_input_id);
+        if (state.prob_active) {
+            state.proposal_dists.push_back(std::move(last.dist));
+            last.dist.ids.clear();
+            last.dist.probs.clear();
+        }
         current_n_past++;
         if (!llama_set_draft_input_hidden_state_copy(ctx, last.embd.data(), last.embd.size())) {
             llama_batch_free(mtp_batch);
@@ -3446,23 +3997,77 @@ std::vector<llama_token> mtp_speculative_gen_draft(
 
     int n_decode = 0;
     for (int i = i0; i < n_draft; ++i) {
+        if (use_survival && i > 0) {
+            const float u_optim = (1.0f + surv_exp_acc + surv_p_cum) / surv_cost(i + 1);
+            if (surv_p_cum < surv_floor || u_optim <= surv_best_u) {
+                break;
+            }
+        } else if (evict_enabled && i > 0) {
+            const float u_optim = (evict_exp_tok + evict_p_cum) / evict_cost(i + 1);
+            if (u_optim <= evict_best_u) {
+                break;
+            }
+        }
+
         mtp_batch.n_tokens = 0;
         const llama_pos draft_pos = constant_draft_positions ? n_past : current_n_past;
         common_batch_add(mtp_batch, current_input_id, draft_pos, {seq_id}, true);
-        llama_set_mtp_step_idx(ctx, std::min(i, n_mtp_heads - 1));
+        int32_t step_idx_arg = std::min(i, n_mtp_heads - 1);
+        if (d2t_mode >= 2 && n_mtp_heads == 1) {
+            step_idx_arg = (i == 0) ? 0 : ((i >= 2 || prev_step_prob >= 0.85f) ? 2 : 1);
+        }
+        llama_set_mtp_step_idx(ctx, step_idx_arg);
 
         ++n_decode;
         if (llama_decode(ctx, mtp_batch) != 0) {
             break;
         }
 
-        llama_token id_next = common_sampler_sample_speculative(smpl, ctx, 0, prob_ptr);
+        if (i == 0) {
+            state.oracle_capture(0);
+        }
+        common_speculative_token_dist step_dist;
+        llama_token id_next = state.prob_active
+            ? state.sample_prob_from_logits(0, &prob, step_dist)
+            : common_sampler_sample_speculative(smpl, ctx, 0, prob_ptr);
+        prev_step_prob = prob;
 
-        if (i > 0 && prob_ptr && prob < p_min) {
+        if (use_survival) {
+            const float ak = std::clamp(state.surv_ema * prob, 0.0f, 1.0f);
+            const float p_next = surv_p_cum * ak;
+            const float e_next = surv_exp_acc + p_next;
+            const float u_next = (1.0f + e_next) / surv_cost(i + 1);
+            if (i > 0 && (p_next < surv_floor || u_next <= surv_best_u)) {
+                break;
+            }
+            surv_p_cum   = p_next;
+            surv_exp_acc = e_next;
+            surv_best_u  = u_next;
+        } else if (evict_enabled) {
+            const float cp = evict_cal_p(prob);
+            const float p_next = evict_p_cum * cp;
+            const float e_next = evict_exp_tok + p_next;
+            const float u_next = e_next / evict_cost(i + 1);
+            if (evict_enabled >= 2 && i == 0 && u_next < 1.0f &&
+                (e_next + p_next) / evict_cost(2) < 1.0f) {
+                // High-entropy k*=0 skip: better to verify nt=1 than waste expert reads on low-p draft.
+                break;
+            }
+            if (i > 0 && u_next <= evict_best_u) {
+                // EVICT: adding this token reduces expected throughput utility; drop it and stop.
+                break;
+            }
+            evict_p_cum = p_next;
+            evict_exp_tok = e_next;
+            evict_best_u = u_next;
+        } else if (i > 0 && prob_ptr && prob < step_p_min(i)) {
             break;
         }
 
         drafts.push_back(id_next);
+        if (state.prob_active) {
+            state.proposal_dists.push_back(std::move(step_dist));
+        }
 
         const float * emb = llama_get_embeddings_ith(ctx, 0);
         if (!emb) {
@@ -3478,10 +4083,21 @@ std::vector<llama_token> mtp_speculative_gen_draft(
         current_input_id = id_next;
         current_n_past++;
 
-        if (prob_ptr && prob < p_min) {
+        if (use_survival) {
+            if (i + 1 < n_draft && (surv_p_cum < surv_floor ||
+                (1.0f + surv_exp_acc + surv_p_cum) / surv_cost(i + 2) <= surv_best_u)) {
+                break;
+            }
+        } else if (evict_enabled) {
+            if (i + 1 < n_draft && (evict_exp_tok + evict_p_cum) / evict_cost(i + 2) <= evict_best_u) {
+                break;
+            }
+        } else if (prob_ptr && prob < step_p_min(i + 1)) {
             break;
         }
     }
+    state.surv_last_drafted = (int) drafts.size();
+    state.surv_last_pred    = surv_exp_acc;
     llama_batch_free(mtp_batch);
     llama_set_mtp_step_idx(ctx, 0);
     llama_set_mtp_n_heads(ctx, 0);

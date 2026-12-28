@@ -6,6 +6,7 @@
 #endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
+#include "ggml-moe-dio.h"
 
 #include <cassert>
 #include <climits>
@@ -21,6 +22,16 @@
 #include <chrono>
 #include <barrier>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#pragma comment(lib, "advapi32.lib")
+#endif
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -706,15 +717,100 @@ GGML_CALL static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend
     GGML_UNUSED(buft);
 }
 
+#ifdef _WIN32
+GGML_CALL static void ggml_backend_cpu_buffer_free_large(ggml_backend_buffer_t buffer) {
+    VirtualFree(buffer->context, 0, MEM_RELEASE);
+}
+static struct ggml_backend_buffer_i cpu_backend_buffer_i_large = {
+    ggml_backend_cpu_buffer_name,
+    ggml_backend_cpu_buffer_free_large,
+    ggml_backend_cpu_buffer_get_base,
+    NULL,
+    ggml_backend_cpu_buffer_memset_tensor,
+    ggml_backend_cpu_buffer_set_tensor,
+    ggml_backend_cpu_buffer_get_tensor,
+    ggml_backend_cpu_buffer_cpy_tensor,
+    ggml_backend_cpu_buffer_clear,
+    NULL,
+};
+static void ggml_win_enable_priv(const char * name) {
+    HANDLE tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp = {};
+        if (LookupPrivilegeValueA(NULL, name, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+        }
+        CloseHandle(tok);
+    }
+}
+static void ggml_win_purge_standby() {
+    typedef LONG (NTAPI *NtSetSystemInformation_t)(ULONG, PVOID, ULONG);
+    static NtSetSystemInformation_t fn = (NtSetSystemInformation_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetSystemInformation");
+    if (fn) {
+        ULONG cmd = 4; // MemoryPurgeStandbyList
+        fn(80, &cmd, sizeof(cmd)); // SystemMemoryListInformation
+    }
+}
+static thread_local int g_win_lp_class = 0; // 0=hot, 1=routed_exp, 2=skip
+extern "C" void ggml_win_set_lp_class(int cls) { g_win_lp_class = cls; }
+
+static size_t ggml_win_large_page_min() {
+    static size_t lp = 0;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        ggml_win_enable_priv("SeLockMemoryPrivilege");
+        ggml_win_enable_priv("SeProfileSingleProcessPrivilege");
+        lp = GetLargePageMinimum();
+    }
+    return lp;
+}
+#endif
+
 GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     size += TENSOR_ALIGNMENT;   // malloc may return an address that is not aligned
+#ifdef _WIN32
+    int cls = g_win_lp_class;
+    if (cls != 2 && size >= (6u << 20)) {
+        static size_t exp_lp_used = 0;
+        static size_t exp_lp_cap = 0;
+        if (exp_lp_cap == 0) {
+            const char * env = getenv("GGML_WIN_EXP_LP_MIB");
+            exp_lp_cap = (size_t)(env ? atoi(env) : 5000) << 20;
+        }
+        bool allow = (cls == 0) || (exp_lp_used + size <= exp_lp_cap);
+        size_t lp = allow ? ggml_win_large_page_min() : 0;
+        if (lp > 0) {
+            static size_t bytes_since_purge = (512u << 20);
+            size_t alloc_sz = ((size + lp - 1) / lp) * lp;
+            void * lp_data = VirtualAlloc(NULL, alloc_sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+            DWORD err = lp_data ? 0 : GetLastError();
+            if (!lp_data && err == 1450 && bytes_since_purge >= (512u << 20)) {
+                ggml_win_purge_standby();
+                bytes_since_purge = 0;
+                lp_data = VirtualAlloc(NULL, alloc_sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+                err = lp_data ? 0 : GetLastError();
+            }
+            bytes_since_purge += alloc_sz;
+            if (lp_data != NULL) {
+                if (cls == 1) exp_lp_used += alloc_sz;
+                fprintf(stderr, "ggml_backend_cpu: [%s] allocated %.2f MiB in 2 MiB Large Pages\n", cls == 0 ? "HOT" : "EXP", alloc_sz / (1024.0 * 1024.0));
+                return ggml_backend_buffer_init(buft, cpu_backend_buffer_i_large, lp_data, size);
+            } else {
+                fprintf(stderr, "ggml_backend_cpu: [%s] Large Pages unavailable for %.2f MiB (err=%lu)\n", cls == 0 ? "HOT" : "EXP", alloc_sz / (1024.0 * 1024.0), err);
+            }
+        }
+    }
+#endif
     void * data = malloc(size); // TODO: use GGML_ALIGNED_MALLOC (move to ggml-impl.h)
     if (data == NULL) {
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
 #ifdef GGML_NUMA_SHARD
-    if (size >= (32u << 20)) {
+    if (size >= (4u << 20) && size < (700u << 20)) {
         ggml_numa_advise_huge_pages(data, size, true);   // --numa shard only: weights, KV, checkpoints
     }
 #endif
@@ -1308,6 +1404,14 @@ void ggml_backend_prefetch_register_mapping(const void * addr, size_t size) {
 
 void ggml_backend_prefetch_unregister_mapping(const void * addr) {
     ggml_moe_prefetch_unregister_mapping(addr);
+}
+
+void ggml_backend_dio_register_mapping(const void * addr, size_t size, const char * path) {
+    ggml_moe_dio_register_mapping(addr, size, path);
+}
+
+void ggml_backend_dio_unregister_mapping(const void * addr) {
+    ggml_moe_dio_unregister_mapping(addr);
 }
 
 static inline bool ggml_backend_sched_offload_enabled(ggml_backend_sched_t sched, enum ggml_op op) {
@@ -2886,13 +2990,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids = (int *)malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies      = (ggml_tensor **)malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
-    const size_t nodes_size = graph_size + GGML_SCHED_MAX_SPLITS*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+    const size_t max_splits_alloc = (n_backends == 1) ? 4 : GGML_SCHED_MAX_SPLITS;
+    const size_t nodes_size = graph_size + max_splits_alloc*GGML_SCHED_MAX_SPLIT_INPUTS*2;
     sched->node_backend_ids = (int *)calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
     sched->leaf_backend_ids = (int *)calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
     sched->prev_node_backend_ids = (int *)calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
     sched->prev_leaf_backend_ids = (int *)calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
 
-    sched->context_buffer_size = GGML_SCHED_MAX_SPLITS*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    sched->context_buffer_size = max_splits_alloc*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *)malloc(sched->context_buffer_size);
 
     const int initial_splits_capacity = 16;

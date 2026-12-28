@@ -1962,9 +1962,8 @@ llm_expert_gating_func_type   gating_op,
             auto& hparams = lctx.model.hparams;
             selected_experts = ggml_grouped_topk(ctx, selection_probs, hparams.n_expert_groups, hparams.n_group_used, 2, n_expert_used);
         } else {
-            //selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used,
-            //        lctx.cparams.min_experts, lctx.cparams.thresh_experts); // [n_expert_used, n_tokens]
-            selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used,
+                    lctx.cparams.min_experts, lctx.cparams.thresh_experts); // [n_expert_used, n_tokens]
         }
     }
 
@@ -2675,7 +2674,14 @@ llm_expert_gating_func_type   gating_op,
             routed_out = ggml_add(ctx, routed_out, input);
             cb(routed_out, "routed_out_with_inp", il);
         }
-        ggml_build_forward_expand(graph, routed_out);
+        static const bool win_shexp_first = []() {
+            const char * env = std::getenv("GGML_WIN_MOE_PREFETCH");
+            return env != nullptr && std::atoi(env) >= 4;
+        }();
+        const bool defer_routed_expand = win_shexp_first && !split_up_shexp && up_shexp && gate_shexp && down_shexp;
+        if (!defer_routed_expand) {
+            ggml_build_forward_expand(graph, routed_out);
+        }
 
         bool handled_add_extra = false;
         if (up_shexp && gate_shexp && down_shexp) {
@@ -2753,9 +2759,13 @@ llm_expert_gating_func_type   gating_op,
                         nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
                 cb(shared_out, "ffn_shexp_out", il);
                 if (shexp_gate) {
+                    static const bool fuse_shexp_gate = []() {
+                        const char * e = std::getenv("GGML_QWEN4_FUSE");
+                        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+                    }();
                     auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
                     cb(shared_gate, "shared_expert_gate", il);
-                    if (shared_gate->ne[1] == 1) {
+                    if (fuse_shexp_gate || shared_gate->ne[1] == 1) {
                         shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
                     } else {
                         shared_gate = ggml_sigmoid(ctx, shared_gate);
@@ -2763,6 +2773,10 @@ llm_expert_gating_func_type   gating_op,
                         shared_out = ggml_mul(ctx, shared_out, shared_gate);
                     }
                     cb(shared_out, "ffn_shexp_gated", il);
+                }
+                if (defer_routed_expand) {
+                    ggml_build_forward_expand(graph, shared_out);
+                    ggml_build_forward_expand(graph, routed_out);
                 }
                 cur = ggml_add(ctx, routed_out, shared_out);
                 cb(cur, "ffn_out", il);

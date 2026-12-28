@@ -2736,12 +2736,25 @@ void llm_load_hparams(
                     }
                     hparams.dflash_softcap_after_correction = mode == "after_correction";
                 }
+                // Qwen4 DFlash2 models are trained on the attention-input (hc_mixed) tap.
+                // Default to attn_input for LLM_ARCH_DFLASH2 (llama_model_dflash_target_attn_input
+                // gates this to LLM_ARCH_QWEN4EXP targets only), unless explicitly overridden.
+                hparams.dflash_target_attn_input = true;
                 std::string tap;
                 if (ml.get_key("dflash.target_tap", tap, false)) {
                     if (tap != "attn_input" && tap != "output") {
                         throw std::runtime_error("invalid DFlash2 target_tap: " + tap);
                     }
                     hparams.dflash_target_attn_input = tap == "attn_input";
+                } else if (ml.get_key("dflash.target_feature", tap, false)) {
+                    hparams.dflash_target_attn_input = (tap == "hc_mixed" || tap == "attn_input");
+                }
+                if (const char * env_tap = std::getenv("GGML_DFLASH_TARGET_TAP")) {
+                    if (std::strcmp(env_tap, "output") == 0) {
+                        hparams.dflash_target_attn_input = false;
+                    } else if (std::strcmp(env_tap, "attn_input") == 0) {
+                        hparams.dflash_target_attn_input = true;
+                    }
                 }
                 ml.get_key(LLM_KV_TOKENIZER_MASK_ID,       hparams.dflash_mask_token_id);
                 ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn, false);

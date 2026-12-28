@@ -79,6 +79,11 @@ struct llama_model_loader {
         std::vector<float> f8_scale;
         std::vector<float> expert_scale; // folded into the fp16 block deltas at load
         bool mxfp4_repack = false;
+        bool is_expert_packed = false;
+        size_t pack_stride = 0;
+
+        llama_tensor_weight(uint16_t idx, size_t offs, ggml_tensor * tensor, size_t pack_stride)
+            : idx(idx), offs(offs), tensor(tensor), is_expert_packed(true), pack_stride(pack_stride) {}
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const char * name, const struct gguf_context * gguf_ctx, ggml_tensor * tensor, const std::vector<size_t> & tensor_ends) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx, name);

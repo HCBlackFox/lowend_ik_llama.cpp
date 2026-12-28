@@ -506,6 +506,23 @@ static std::string render_memory_metrics(const json & memory_data) {
 }
 
 int main(int argc, char ** argv) {
+#ifdef _WIN32
+    // Disable Windows 11 EcoQoS / background power throttling on llama-server
+    {
+        struct win_power_throttling_t {
+            unsigned long Version;
+            unsigned long ControlMask;
+            unsigned long StateMask;
+        };
+        using fn_set_proc_info_t = int (WINAPI *)(void *, int, void *, unsigned long);
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        auto pSetProcInfo = hK32 ? reinterpret_cast<fn_set_proc_info_t>(GetProcAddress(hK32, "SetProcessInformation")) : nullptr;
+        if (pSetProcInfo) {
+            win_power_throttling_t pt = { 1, 0x1 /* EXECUTION_SPEED */, 0 /* disable throttling */ };
+            pSetProcInfo(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pt, sizeof(pt));
+        }
+    }
+#endif
 #if SERVER_VERBOSE != 1
     log_disable();
 #endif

@@ -6161,7 +6161,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     return false;
             }
             break;
-        case GGML_OP_MULTI_ADD_UNARY: return true;
+        case GGML_OP_MULTI_ADD_UNARY: return op->src[2] == NULL;
         case GGML_OP_FUSED_MUL_UNARY: return ggml_is_contiguous(op->src[0]);
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:

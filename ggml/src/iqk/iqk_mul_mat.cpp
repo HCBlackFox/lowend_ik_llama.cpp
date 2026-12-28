@@ -15,6 +15,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <atomic>
 #include <type_traits>
 #include <vector>
 #include <new>
@@ -63,12 +65,33 @@ namespace {
 struct MulMat {
     std::array<mul_mat_t, IQK_MAX_NY> funcs = {};
     mul_mat_t func16 = nullptr;
+    mul_mat_multi_t func_multi = nullptr;
+    int func_multi_min_y = 9;
     inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y) {
 #ifdef __aarch64__
         constexpr int k_x_step = 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
 #else
         constexpr int k_x_step = 64; // This works best on my Ryzen-7950X (but differences to other tile size are small)
 #endif
+        if (func_multi && (nrc_y - info.cur_y) >= func_multi_min_y) {
+            constexpr int k_y_tile = 128;
+            int n_left_y = nrc_y - info.cur_y;
+            for (int ix = 0; ix < nrc_x; ix += k_x_step) {
+                auto this_info = info;
+                this_info.s += ix;
+                this_info.row0 += ix;
+                int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
+                int rem_y = n_left_y;
+                while (rem_y > 0) {
+                    int step_y = rem_y > k_y_tile ? k_y_tile : rem_y;
+                    func_multi(n, (const void *)((const char *)vx + ix*bx), bx, this_info, this_nrc_x, step_y);
+                    this_info.cur_y += step_y;
+                    rem_y -= step_y;
+                }
+            }
+            info.cur_y = nrc_y;
+            return;
+        }
         if (func16 && nrc_y >= 16) {
             int n_step = (nrc_y - info.cur_y)/16;
             for (int ix = 0; ix < nrc_x; ix += k_x_step) {
@@ -195,6 +218,58 @@ struct MulMat {
                 for (int j = 0; j < this_nrc_x; ++j) result[j] *= tmp[ky*xstep + j];
             }
         };
+        if (func_multi && (nrc_y - info.cur_y) >= func_multi_min_y) {
+            constexpr int k_y_tile = 128;
+            alignas(32) float tmp_m[k_x_step * k_y_tile];
+            int n_left_y = nrc_y - info.cur_y;
+            for (int ix = 0; ix < nrc_x; ix += k_x_step) {
+                auto this_info = info;
+                this_info.s += ix;
+                int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
+                int rem_y = n_left_y;
+                while (rem_y > 0) {
+                    int step_y = rem_y > k_y_tile ? k_y_tile : rem_y;
+                    func_multi(n, (const void *)((const char *)vx_gate + ix*bx), bx, with_aec(this_info, aec_gate, ix), this_nrc_x, step_y);
+                    for (int ky = 0; ky < step_y; ++ky) {
+                        if (gate_b) {
+                            auto b = gate_b + ix;
+                            auto x = this_info.dst_row(ky);
+                            for (int j = 0; j < this_nrc_x; ++j) x[j] += b[j];
+                        }
+                        if (op == GGML_UNARY_OP_SITU_GLU) {
+                            situ(this_nrc_x, this_info.dst_row(ky), tmp_m + ky*k_x_step, situ_beta);
+                        } else {
+                            activate(op, this_nrc_x, this_info.dst_row(ky), tmp_m + ky*k_x_step);
+                        }
+                        if (op != GGML_UNARY_OP_SITU_GLU && limit > 1e-6f) {
+                            for (int j = 0; j < this_nrc_x; ++j) tmp_m[ky*k_x_step + j] = std::min(tmp_m[ky*k_x_step + j], limit);
+                        }
+                    }
+                    func_multi(n, (const void *)((const char *)vx_up + ix*bx), bx, with_aec(this_info, aec_up, ix), this_nrc_x, step_y);
+                    for (int ky = 0; ky < step_y; ++ky) {
+                        auto result = this_info.dst_row(ky);
+                        if (up_b) {
+                            auto b = up_b + ix;
+                            for (int j = 0; j < this_nrc_x; ++j) result[j] += b[j];
+                        }
+                        if (op == GGML_UNARY_OP_SITU_GLU) {
+                            if (situ_beta_linear > 0.0f) {
+                                situ_up(this_nrc_x, result, result, situ_beta_linear);
+                            }
+                        } else if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+                            clamp_oai(this_nrc_x, result);
+                        } else if (limit > 1e-6f) {
+                            for (int j = 0; j < this_nrc_x; ++j) result[j] = std::max(-limit, std::min(limit, result[j]));
+                        }
+                        for (int j = 0; j < this_nrc_x; ++j) result[j] *= tmp_m[ky*k_x_step + j];
+                    }
+                    this_info.cur_y += step_y;
+                    rem_y -= step_y;
+                }
+            }
+            info.cur_y = nrc_y;
+            return;
+        }
         if (func16 && nrc_y >= 16) {
             int n_step = (nrc_y - info.cur_y)/16;
             for (int ix = 0; ix < nrc_x; ix += k_x_step) {
@@ -268,42 +343,65 @@ struct MulMat {
 #ifdef HAVE_FANCY_SIMD
         auto q8_k_type = GGML_TYPE_Q8_K_R16;
         constexpr int k_min_nrc_y = 16;
+        const int r4_min_ny = 32;
+        const int kq_min_ny = r4_min_ny;
+        const int iq2_min_ny = r4_min_ny;
+        const int iq2_s_min_ny = std::min(16, r4_min_ny);
 #else
         auto q8_k_type = GGML_TYPE_Q8_K_R8;
         constexpr int k_min_nrc_y = 32;
+        static int g_pp_dequant_ny = -1;
+        if (g_pp_dequant_ny < 0) {
+            const char * e = std::getenv("GGML_PP_DEQUANT_NY");
+            g_pp_dequant_ny = (e != nullptr && std::atoi(e) > 0) ? std::atoi(e) : 32;
+        }
+        static int g_kquant_direct_pp = -1;
+        if (g_kquant_direct_pp < 0) {
+            const char * e = std::getenv("GGML_KQUANT_DIRECT_PP");
+            g_kquant_direct_pp = (e != nullptr && std::atoi(e) == 0) ? 0 : 1;
+        }
+        const int r4_min_ny = g_pp_dequant_ny;
+        const int kq_min_ny = g_kquant_direct_pp ? 1000000 : r4_min_ny;
+#if !defined(HAVE_VNNI256)
+        const int iq2_min_ny = kq_min_ny;
+        const int iq2_s_min_ny = kq_min_ny;
+#else
+        const int iq2_min_ny = r4_min_ny;
+        const int iq2_s_min_ny = std::min(16, r4_min_ny);
+#endif
 #endif
         switch (type) {
             case GGML_TYPE_IQ2_XXS: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_XXS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_XXS_R4: return nrc_y >= iq2_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ2_XS : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_XS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_XS_R4: return nrc_y >= iq2_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ2_S  : return nrc_y >= 16 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_S_R4: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_S_R4: return nrc_y >= iq2_s_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ3_XXS: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_XXS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_XXS_R4: return nrc_y >= iq2_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ4_XS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ4_XS_R8: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ4_XS_R8: return nrc_y >= kq_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ3_S  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_S_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_S_R4: return nrc_y >= kq_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q2_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q2_K_R4: return nrc_y >= r4_min_ny ? q8_k_type : type;
             case GGML_TYPE_Q3_K   : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q3_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q3_K_R4: return nrc_y >= r4_min_ny ? q8_k_type : type;
             case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q4_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q4_K_R4: return nrc_y >= kq_min_ny ? q8_k_type : type;
             case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q5_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q5_K_R4: return nrc_y >= kq_min_ny ? q8_k_type : type;
             case GGML_TYPE_Q6_K   : return nrc_y >= 64 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_Q6_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q6_K_R4: return nrc_y >= kq_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ2_KS : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_K  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_K_R4: return nrc_y >= r4_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ2_KL : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ3_KS : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ3_K  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_K_R4: return nrc_y >= r4_min_ny ? q8_k_type : type;
             case GGML_TYPE_IQ4_KS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_KS_R4: return nrc_y >= 32 ? q8_k_type : type;
 #ifdef HAVE_FANCY_SIMD
@@ -635,8 +733,63 @@ extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
     return MulMat::is_dequant_better(ggml_type(type), Ny);
 }
 
+static thread_local std::atomic<int> * g_iqk_tl_dyn_ctr = nullptr;
+static thread_local int g_iqk_tl_pp_q7 = 0;
+
+static inline int iqk_get_dyn_chunk_rows() {
+    static int val = -1;
+    if (val < 0) {
+        const char * e = std::getenv("GGML_IQK_DYN_CHUNK");
+        val = (e != nullptr) ? std::atoi(e) : 0;
+    }
+    return val;
+}
+
+static inline int iqk_pp_dyn_tile_enabled() {
+    static int val = -1;
+    if (val < 0) {
+        const char * e = std::getenv("GGML_IQK_PP_DYN_TILE");
+        val = (e != nullptr) ? std::atoi(e) : 1; // default ON for Ny >= 16 (PP only)
+    }
+    return val;
+}
+
+static inline int iqk_dn_dyn_head_enabled() {
+    static int val = -1;
+    if (val < 0) {
+        const char * e = std::getenv("GGML_DN_DYN_HEAD");
+        val = (e != nullptr) ? std::atoi(e) : 1; // default ON: 1-head atomic stealing across 32 heads
+    }
+    return val;
+}
+
+extern "C" IQK_API void iqk_set_dyn_chunk_ctr(void * ctr) {
+    g_iqk_tl_dyn_ctr = (std::atomic<int> *)ctr;
+}
+
+extern "C" IQK_API void iqk_set_pp_q7_active(int active) {
+    g_iqk_tl_pp_q7 = active;
+}
+
+extern "C" IQK_API int iqk_get_pp_q7_active(void) {
+    return g_iqk_tl_pp_q7;
+}
+
 template <typename Work>
 static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, bool split_y, int ith, int nth, const Work& work) {
+    if (Ny >= 16 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && iqk_pp_dyn_tile_enabled() && nunit >= nth * 2) {
+        int step = max_units > 0 ? max_units : 1;
+        while (step > 1 && (nunit / step) < nth * 4) {
+            step >>= 1;
+        }
+        for (;;) {
+            const int u = g_iqk_tl_dyn_ctr->fetch_add(step, std::memory_order_relaxed);
+            if (u >= nunit) break;
+            const int n = std::min(step, nunit - u);
+            work(u * nrow, n * nrow, 0, Ny);
+        }
+        return;
+    }
     constexpr int k_y_blk = 8;
     const int64_t nyb   = split_y ? (Ny + k_y_blk - 1)/k_y_blk : 1;
     const int64_t nwork = nunit*nyb;
@@ -750,6 +903,19 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         const bool is_float = !mm.func16 && (typeA == GGML_TYPE_F32 || typeA == GGML_TYPE_F16 || typeA == GGML_TYPE_BF16);
         if (int num_rows = is_float ? 1 : MulMat::num_rows(ggml_type(typeA)); Ny <= 16 && (is_float || (num_rows >= 4 && Nx%num_rows == 0))) {
             int nunit = Nx/num_rows;
+            const int dyn_rows = iqk_get_dyn_chunk_rows();
+            const int step_units = dyn_rows > 0 ? std::max(1, dyn_rows / num_rows) : 0;
+            if (step_units > 0 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && nunit >= nth * step_units * 2) {
+                for (;;) {
+                    int u0 = g_iqk_tl_dyn_ctr->fetch_add(step_units, std::memory_order_relaxed);
+                    if (u0 >= nunit) break;
+                    int nrc_x = num_rows * std::min(step_units, nunit - u0);
+                    int first = u0 * num_rows;
+                    DataInfo info = with_aec(DataInfo{C + first, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first, 0);
+                    mm.mul_mat_NxM(ne00, (const char *)A + first*row_size_qx, row_size_qx, info, nrc_x, Ny);
+                }
+                return true;
+            }
             int nper  = (nunit + nth - 1)/nth;
             int first = ith*nper;
             if (first < nunit) {
@@ -765,6 +931,20 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             int ntile_x = (Nx + k_tile_x - 1)/k_tile_x;
             int ntile_y = std::max(1, std::min<int>(nth/std::gcd(ntile_x, nth), Ny/8));
             int ntile = ntile_x*ntile_y;
+            if (iqk_get_dyn_chunk_rows() > 0 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && ntile >= nth * 2) {
+                for (;;) {
+                    int itile = g_iqk_tl_dyn_ctr->fetch_add(1, std::memory_order_relaxed);
+                    if (itile >= ntile) break;
+                    int ix = (itile % ntile_x)*k_tile_x;
+                    int nrc_x = std::min<int>(k_tile_x, Nx - ix);
+                    int jy = itile / ntile_x;
+                    int iy0 = (int)((int64_t)jy*Ny/ntile_y);
+                    int iy1 = (int)((int64_t)(jy + 1)*Ny/ntile_y);
+                    DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy0, 1, nullptr, 0};
+                    mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy1);
+                }
+                return true;
+            }
             for (int itile = ith; itile < ntile; itile += nth) {
                 int ix = (itile % ntile_x)*k_tile_x;
                 int nrc_x = std::min<int>(k_tile_x, Nx - ix);
@@ -780,6 +960,20 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         int ntile_x = (Nx + min_step - 1)/min_step;
         int ntile_y = (Ny + min_step - 1)/min_step;
         int ntile   = ntile_x * ntile_y;
+        const bool use_dyn_tile = (Ny >= 16 && iqk_pp_dyn_tile_enabled()) || (iqk_get_dyn_chunk_rows() > 0);
+        if (use_dyn_tile && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && ntile >= nth * 2) {
+            for (;;) {
+                int itile = g_iqk_tl_dyn_ctr->fetch_add(1, std::memory_order_relaxed);
+                if (itile >= ntile) break;
+                int iy = (itile / ntile_x) * min_step;
+                int ix = (itile % ntile_x) * min_step;
+                int nrc_x = std::min<int>(min_step, Nx - ix);
+                int nrc_y = std::min<int>(min_step, Ny - iy);
+                DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0}, ix, 0);
+                mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
+            }
+            return true;
+        }
         for (int itile = ith; itile < ntile; itile += nth) {
             int iy = (itile / ntile_x) * min_step;
             int ix = (itile % ntile_x) * min_step;
@@ -854,6 +1048,54 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             nrc_x = std::min(nrc_x, Nx - first_x);
             DataInfo info = with_aec(DataInfo{C + first_x + (Ny/2)*stride_C, (const char *)B + (Ny/2)*row_size_qy, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, first_x, Ny/2);
             mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x, row_size_qx, info, nrc_x, Ny/2);
+        }
+        return true;
+    }
+
+    const int nunit_all = Nx/num_rows;
+    if (Ny >= 32 && nth > 1 && (nunit_all % nth) != 0 && nunit_all < nth * 8) {
+        // 2D (x, y) balanced thread split (eliminates e.g. 33u/8T = 25% barrier imbalance on N=264 Q8_0_R8)
+        const int y_blk = (Ny >= 512) ? 32 : ((Ny >= 128) ? 16 : 8);
+        const int64_t nyb   = (Ny + y_blk - 1) / y_blk;
+        const int64_t nwork = (int64_t)nunit_all * nyb;
+        const int64_t w_end = nwork * (ith + 1) / nth;
+        const int max_units = std::max(1, 32 / num_rows);
+        for (int64_t w = nwork * ith / nth; w < w_end; ) {
+            const int u = (int)(w / nyb);
+            const int b = (int)(w - (int64_t)u * nyb);
+            if (b == 0 && w + nyb <= w_end) {
+                const int n_u = (int)std::min<int64_t>(max_units, (w_end - w) / nyb);
+                const int ix  = u * num_rows;
+                DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, ix, 0);
+                mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx * ix, row_size_qx, info, n_u * num_rows, Ny);
+                w += (int64_t)n_u * nyb;
+            } else {
+                const int b1 = (int)std::min<int64_t>(nyb, b + (w_end - w));
+                const int ix = u * num_rows;
+                const int first_y = b * y_blk;
+                const int last_y  = std::min<int>(Ny, b1 * y_blk);
+                DataInfo info = with_aec(DataInfo{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0}, ix, 0);
+                mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx * ix, row_size_qx, info, num_rows, last_y);
+                w += b1 - b;
+            }
+        }
+        return true;
+    }
+    const bool pp_dyn = (Ny >= 16 && iqk_pp_dyn_tile_enabled());
+    const int dyn_rows = pp_dyn ? 32 : iqk_get_dyn_chunk_rows();
+    int step_units = dyn_rows > 0 ? std::max(1, dyn_rows / num_rows) : 0;
+    if (pp_dyn && step_units > 1) {
+        while (step_units > 1 && (nunit_all / step_units) < nth * 4) {
+            step_units >>= 1;
+        }
+    }
+    if (step_units > 0 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && nunit_all >= nth * step_units * 2) {
+        for (;;) {
+            int u0 = g_iqk_tl_dyn_ctr->fetch_add(step_units, std::memory_order_relaxed);
+            if (u0 >= nunit_all) break;
+            int nrc_u = std::min(step_units, nunit_all - u0);
+            DataInfo info = with_aec(DataInfo{C + u0*num_rows, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0}, u0*num_rows, 0);
+            mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*u0*num_rows, row_size_qx, info, nrc_u*num_rows, Ny);
         }
         return true;
     }
@@ -957,6 +1199,10 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
             }
         }
         return true;
+    }
+
+    if (ne12 > 1 || ne13 > 1) {
+        g_iqk_tl_dyn_ctr = nullptr;
     }
 
     int gcd = simple_gcd(ne12*ne13, nth);
@@ -1114,6 +1360,27 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     }
     auto num_rows = MulMat::num_rows(ggml_type(typeA));
     GGML_ASSERT(Nx%num_rows == 0);
+    const int nunit_ug = Nx / num_rows;
+    if (!row_mapping && Ny >= 16 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && iqk_pp_dyn_tile_enabled() && nunit_ug >= nth * 2) {
+        int step_u = std::max(1, 32 / num_rows);
+        while (step_u > 1 && (nunit_ug / step_u) < nth * 4) {
+            step_u >>= 1;
+        }
+        for (;;) {
+            const int u0 = g_iqk_tl_dyn_ctr->fetch_add(step_u, std::memory_order_relaxed);
+            if (u0 >= nunit_ug) break;
+            const int nrc_u = std::min(step_u, nunit_ug - u0);
+            const long first_x = (long)u0 * num_rows;
+            const long nrc_x   = (long)nrc_u * num_rows;
+            DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
+                row_size_qy, 0, ne11, row_mapping, nb2/sizeof(float)};
+            auto up_b   = up_b_c   ? (const float *)up_b_c + first_x : nullptr;
+            auto gate_b = gate_b_c ? (const float *)gate_b_c + first_x : nullptr;
+            mm.mul_mat_up_gate_NxM(ne00, (const char *)Aup + row_size_qx*first_x, (const char *)Agate + row_size_qx*first_x, row_size_qx,
+                    up_b, gate_b, info, nrc_x, Ny, unary_op, limit, situ_beta, situ_beta_linear, aec_up, aec_gate, (int)first_x);
+        }
+        return true;
+    }
     auto nrc_x = (Nx/num_rows + nth - 1)/nth;
     auto first_x = ith*nrc_x;
     if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
@@ -1161,7 +1428,20 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_Q8_KV:
         case GGML_TYPE_Q8_KV_R8:
         case GGML_TYPE_Q8_K_R16:
-            return iqk_set_kernels_kquants(ne00, typeA, typeB, mm.funcs, mm.func16);
+#if defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+            if (typeA == GGML_TYPE_Q4_K_R4 || typeA == GGML_TYPE_Q5_K_R4 || typeA == GGML_TYPE_Q6_K_R4) {
+                static const int mode = [] {
+                    const char * v = std::getenv("GGML_PP_K45");
+                    return v ? std::atoi(v) : 0;
+                }();
+                const int bit = (typeA == GGML_TYPE_Q4_K_R4) ? 1 : ((typeA == GGML_TYPE_Q5_K_R4) ? 2 : 4);
+                if (Ny < 16 || !(mode & bit)) {
+                    mm.func_multi = nullptr;
+                    return iqk_set_kernels_kquants(ne00, typeA, typeB, mm.funcs, mm.func16, nullptr);
+                }
+            }
+#endif
+            return iqk_set_kernels_kquants(ne00, typeA, typeB, mm.funcs, mm.func16, &mm.func_multi);
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -1172,7 +1452,13 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_IQ2_S_R4:
         case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ3_S_R4:
-            return iqk_set_kernels_iquants(ne00, typeA, typeB, mm.funcs, mm.func16);
+#if defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+            if (typeA == GGML_TYPE_IQ2_XXS_R4 || typeA == GGML_TYPE_IQ2_XS_R4 ||
+                typeA == GGML_TYPE_IQ2_S_R4   || typeA == GGML_TYPE_IQ3_XXS_R4) {
+                mm.func_multi_min_y = 4;
+            }
+#endif
+            return iqk_set_kernels_iquants(ne00, typeA, typeB, mm.funcs, mm.func16, &mm.func_multi);
         case GGML_TYPE_IQ2_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_KL:
@@ -1228,7 +1514,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_NVFP4_KS:
         case GGML_TYPE_IQ4_KS_R16:
         case GGML_TYPE_IQ5_KS_R16:
-            return iqk_set_kernels_legacy_quants(ne00, typeA, typeB, mm.funcs, mm.func16);
+            return iqk_set_kernels_legacy_quants(ne00, typeA, typeB, mm.funcs, mm.func16, &mm.func_multi);
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ1_S_R4:
@@ -1587,6 +1873,23 @@ void iqk_topk_moe(int n_experts, int n_experts_used, const float * logits,
 void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * logits,
         float * weights, int32_t * ids, int ith, int nth) {
 
+    // Opt-in arXiv:2610.22454 Salience-Protected Prefill-Only Dynamic Expert Reduction (default 0 = OFF)
+    static const int pp_ser_k = []() {
+        const char * e = std::getenv("GGML_PP_SER_K");
+        return (e != nullptr) ? std::atoi(e) : 0;
+    }();
+    static const int pp_ser_protect = []() {
+        const char * e = std::getenv("GGML_PP_SER_PROTECT");
+        int v = (e != nullptr) ? std::atoi(e) : 16;
+        return v >= 0 ? v : 16;
+    }();
+    static const float pp_ser_min_mass = []() {
+        const char * e = std::getenv("GGML_PP_SER_MIN_MASS");
+        return (e != nullptr) ? (float)std::atof(e) : 0.60f;
+    }();
+
+    const bool do_pp_ser = (pp_ser_k > 0 && pp_ser_k < n_experts_used && nrows >= 32);
+
     int npt = (nrows + nth - 1)/nth;
     int first = ith*npt;
     int last  = std::min(nrows, first + npt);
@@ -1595,6 +1898,21 @@ void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * lo
         auto row_weights = weights + row*n_experts_used;
         auto row_ids     = ids     + row*n_experts;
         iqk_topk_moe(n_experts, n_experts_used, row_logits, row_weights, row_ids, nullptr);
+        if (do_pp_ser && row >= pp_ser_protect && row < nrows - pp_ser_protect) {
+            float sum_all = 0.0f, sum_kept = 0.0f;
+            for (int j = 0; j < n_experts_used; ++j) {
+                sum_all += row_weights[j];
+                if (j < pp_ser_k) sum_kept += row_weights[j];
+            }
+            if (sum_all > 0.0f && sum_kept >= pp_ser_min_mass * sum_all) {
+                const float scale = sum_all / sum_kept;
+                for (int j = 0; j < pp_ser_k; ++j) row_weights[j] *= scale;
+                for (int j = pp_ser_k; j < n_experts_used; ++j) {
+                    row_weights[j] = 0.0f;
+                    row_ids[j]     = -1;
+                }
+            }
+        }
     }
 }
 
@@ -1999,9 +2317,274 @@ void iqk_fused_delta_net_neon_impl(int n_heads, int gqa_ratio, int repeat_type, 
 }
 #endif
 #if defined __AVX2__ && !defined __AVX512F__
-// Prompt processing: split the work over (head, block of kRows state rows) instead of over heads only. The rows
-// of the state are independent, so the result does not change. This gives more tasks than heads when there are
-// many threads, and the kRows x head_dim slice of the state, copied into a contiguous buffer, stays in L1.
+// L1-stripped (kRows = 16 -> 8 KiB tile, 2 ways of 32 KiB 8-way L1D, zero 512B set conflicts, 14 YMM -> zero spills)
+// + next-token-fused single-pass AVX2 DeltaNet + optional non-temporal stores on saved_steps.
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_avx2_fused(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth) {
+    constexpr int kRows = 16;
+    static_assert(head_dim % kRows == 0);
+    const int total_heads = n_heads * n_seqs;
+    const float scale = 1.0f / sqrtf((float) head_dim);
+
+    static int g_nt_stream = -1;
+    if (g_nt_stream < 0) {
+        const char * e = std::getenv("GGML_DN_NT_STREAM");
+        g_nt_stream = (e != nullptr) ? std::atoi(e) : 1;
+    }
+    const bool nt_stream = (g_nt_stream != 0);
+    bool did_nt = false;
+
+    const bool use_dyn_heads = (iqk_dn_dyn_head_enabled() != 0 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && total_heads >= nth * 2);
+    const int heads_per_thread = (total_heads + nth - 1) / nth;
+    const int h_start = ith * heads_per_thread;
+    const int h_end = std::min(total_heads, h_start + heads_per_thread);
+
+    alignas(64) float S[head_dim * kRows];
+    float beta_stack[64], decay_stack[64], attn_stack[64];
+    std::vector<float> beta_vec, decay_vec, attn_vec;
+    float * beta_p  = beta_stack;
+    float * decay_p = decay_stack;
+    float * attn_p  = attn_stack;
+    if (n_tokens > 64) {
+        beta_vec.resize(n_tokens);
+        decay_vec.resize(n_tokens);
+        attn_vec.resize(n_tokens);
+        beta_p  = beta_vec.data();
+        decay_p = decay_vec.data();
+        attn_p  = attn_vec.data();
+    }
+
+    int h_static = h_start;
+    for (;;) {
+        int h_idx;
+        if (use_dyn_heads) {
+            h_idx = g_iqk_tl_dyn_ctr->fetch_add(1, std::memory_order_relaxed);
+            if (h_idx >= total_heads) break;
+        } else {
+            if (h_static >= h_end) break;
+            h_idx = h_static++;
+        }
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const int qkv_head_offset_kq = batch_idx * (head_dim * n_tokens * n_heads / gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int qkv_token_stride   = head_dim;
+        const int g_batch_offset     = batch_idx * n_tokens * n_heads;
+        const int state_head_offset  = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
+        const int out_head_offset    = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim;
+        const int out_token_stride   = head_dim * n_heads;
+
+        if (n_tokens <= 0) {
+            if (state_out != state_in) {
+                std::memcpy(state_out + state_head_offset, state_in + state_head_offset, head_dim * head_dim * sizeof(float));
+            }
+            continue;
+        }
+
+        // Precompute per-token scalars ONCE per head (shared across all 8 row stripes)
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * q_t = q_data + qkv_head_offset_kq + t * qkv_token_stride;
+            const float * k_t = k_data + qkv_head_offset_kq + t * qkv_token_stride;
+            __m256 vqksum = _mm256_setzero_ps();
+            for (int i = 0; i < head_dim; i += 8) {
+                vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+            }
+            const float g_val    = g_data[g_batch_offset + t * n_heads + head_idx];
+            const float beta_raw = beta_data[g_batch_offset + t * n_heads + head_idx];
+            beta_p[t]  = 1.0f / (1.0f + expf(-beta_raw));
+            decay_p[t] = expf(fminf(g_val, 50.0f));
+            attn_p[t]  = hsum_float_8(vqksum) * scale;
+        }
+
+        const __m256 vmin = _mm256_set1_ps(-1e6f);
+        const __m256 vmax = _mm256_set1_ps( 1e6f);
+
+        for (int r0 = 0; r0 < head_dim; r0 += kRows) {
+            const float * q0    = q_data + qkv_head_offset_kq;
+            const float * k0    = k_data + qkv_head_offset_kq;
+            const float * st_in = state_in + state_head_offset + r0;
+
+            __m256 vp0 = _mm256_setzero_ps(), vp1 = _mm256_setzero_ps();
+            __m256 ov0 = _mm256_setzero_ps(), ov1 = _mm256_setzero_ps();
+            for (int col = 0; col < head_dim; ++col) {
+                const float * sr = st_in + col * head_dim;
+                __m256 s0 = _mm256_loadu_ps(sr);
+                __m256 s1 = _mm256_loadu_ps(sr + 8);
+                _mm256_store_ps(S + col * kRows,     s0);
+                _mm256_store_ps(S + col * kRows + 8, s1);
+                __m256 vk = _mm256_set1_ps(k0[col]);
+                __m256 vq = _mm256_set1_ps(q0[col]);
+                vp0 = _mm256_fmadd_ps(s0, vk, vp0);
+                vp1 = _mm256_fmadd_ps(s1, vk, vp1);
+                ov0 = _mm256_fmadd_ps(s0, vq, ov0);
+                ov1 = _mm256_fmadd_ps(s1, vq, ov1);
+            }
+
+            for (int t = 0; t < n_tokens; ++t) {
+                const float beta_val   = beta_p[t];
+                const float decay      = decay_p[t];
+                const float attn_score = attn_p[t];
+                const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + t * vnb1 + r0;
+                float * out_t     = out_data + out_head_offset + t * out_token_stride + r0;
+
+                __m256 c_beta  = _mm256_set1_ps(beta_val);
+                __m256 c_decay = _mm256_set1_ps(decay);
+                __m256 c_scale = _mm256_set1_ps(scale);
+                __m256 c_attn  = _mm256_set1_ps(attn_score);
+
+                __m256 vn0 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t),     c_beta), _mm256_mul_ps(_mm256_mul_ps(vp0, c_beta), c_decay));
+                __m256 vn1 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + 8), c_beta), _mm256_mul_ps(_mm256_mul_ps(vp1, c_beta), c_decay));
+                _mm256_storeu_ps(out_t,     _mm256_fmadd_ps(vn0, c_attn, _mm256_mul_ps(_mm256_mul_ps(ov0, c_decay), c_scale)));
+                _mm256_storeu_ps(out_t + 8, _mm256_fmadd_ps(vn1, c_attn, _mm256_mul_ps(_mm256_mul_ps(ov1, c_decay), c_scale)));
+
+                const float * k_t = k_data + qkv_head_offset_kq + t * qkv_token_stride;
+                __m256 vd = _mm256_set1_ps(decay);
+
+                if (t + 1 < n_tokens) {
+                    const float * q_next = q_data + qkv_head_offset_kq + (t + 1) * qkv_token_stride;
+                    const float * k_next = k_data + qkv_head_offset_kq + (t + 1) * qkv_token_stride;
+                    vp0 = _mm256_setzero_ps(); vp1 = _mm256_setzero_ps();
+                    ov0 = _mm256_setzero_ps(); ov1 = _mm256_setzero_ps();
+                    if (saved_steps) {
+                        const bool saved_bf16 = (state_step_stride < 0);
+                        const int  step_stride = saved_bf16 ? -state_step_stride : state_step_stride;
+                        if (saved_bf16) {
+                            uint16_t * sv_base = (uint16_t *)saved_steps + state_head_offset + (size_t)t * step_stride + r0;
+                            const __m256i v7fff = _mm256_set1_epi32(0x7FFF);
+                            const __m256i v1    = _mm256_set1_epi32(1);
+                            if (nt_stream && (((uintptr_t)sv_base & 31u) == 0)) {
+                                did_nt = true;
+                                for (int col = 0; col < head_dim; ++col) {
+                                    __m256 vk = _mm256_set1_ps(k_t[col]);
+                                    __m256 s0 = _mm256_load_ps(S + col * kRows);
+                                    __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                                    s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                                    s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                                    _mm256_store_ps(S + col * kRows,     s0);
+                                    _mm256_store_ps(S + col * kRows + 8, s1);
+                                    __m256i i0 = _mm256_castps_si256(s0);
+                                    __m256i i1 = _mm256_castps_si256(s1);
+                                    __m256i r0_v = _mm256_add_epi32(_mm256_add_epi32(i0, v7fff), _mm256_and_si256(_mm256_srli_epi32(i0, 16), v1));
+                                    __m256i r1_v = _mm256_add_epi32(_mm256_add_epi32(i1, v7fff), _mm256_and_si256(_mm256_srli_epi32(i1, 16), v1));
+                                    __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(r0_v, 16), _mm256_srli_epi32(r1_v, 16)), 0xD8);
+                                    _mm256_stream_si256((__m256i *)(sv_base + col * head_dim), pk);
+                                    __m256 vkn = _mm256_set1_ps(k_next[col]);
+                                    __m256 vqn = _mm256_set1_ps(q_next[col]);
+                                    vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                                    vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                                    ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                                    ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+                                }
+                            } else {
+                                for (int col = 0; col < head_dim; ++col) {
+                                    __m256 vk = _mm256_set1_ps(k_t[col]);
+                                    __m256 s0 = _mm256_load_ps(S + col * kRows);
+                                    __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                                    s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                                    s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                                    _mm256_store_ps(S + col * kRows,     s0);
+                                    _mm256_store_ps(S + col * kRows + 8, s1);
+                                    __m256i i0 = _mm256_castps_si256(s0);
+                                    __m256i i1 = _mm256_castps_si256(s1);
+                                    __m256i r0_v = _mm256_add_epi32(_mm256_add_epi32(i0, v7fff), _mm256_and_si256(_mm256_srli_epi32(i0, 16), v1));
+                                    __m256i r1_v = _mm256_add_epi32(_mm256_add_epi32(i1, v7fff), _mm256_and_si256(_mm256_srli_epi32(i1, 16), v1));
+                                    __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(r0_v, 16), _mm256_srli_epi32(r1_v, 16)), 0xD8);
+                                    _mm256_storeu_si256((__m256i *)(sv_base + col * head_dim), pk);
+                                    __m256 vkn = _mm256_set1_ps(k_next[col]);
+                                    __m256 vqn = _mm256_set1_ps(q_next[col]);
+                                    vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                                    vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                                    ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                                    ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+                                }
+                            }
+                        } else {
+                            float * sv_base = saved_steps + state_head_offset + (size_t)t * step_stride + r0;
+                            if (nt_stream && (((uintptr_t)sv_base & 31u) == 0)) {
+                                did_nt = true;
+                                for (int col = 0; col < head_dim; ++col) {
+                                    __m256 vk = _mm256_set1_ps(k_t[col]);
+                                    __m256 s0 = _mm256_load_ps(S + col * kRows);
+                                    __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                                    s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                                    s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                                    _mm256_store_ps(S + col * kRows,     s0);
+                                    _mm256_store_ps(S + col * kRows + 8, s1);
+                                    float * sv = sv_base + col * head_dim;
+                                    _mm256_stream_ps(sv,     s0);
+                                    _mm256_stream_ps(sv + 8, s1);
+                                    __m256 vkn = _mm256_set1_ps(k_next[col]);
+                                    __m256 vqn = _mm256_set1_ps(q_next[col]);
+                                    vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                                    vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                                    ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                                    ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+                                }
+                            } else {
+                                for (int col = 0; col < head_dim; ++col) {
+                                    __m256 vk = _mm256_set1_ps(k_t[col]);
+                                    __m256 s0 = _mm256_load_ps(S + col * kRows);
+                                    __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                                    s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                                    s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                                    _mm256_store_ps(S + col * kRows,     s0);
+                                    _mm256_store_ps(S + col * kRows + 8, s1);
+                                    float * sv = sv_base + col * head_dim;
+                                    _mm256_storeu_ps(sv,     s0);
+                                    _mm256_storeu_ps(sv + 8, s1);
+                                    __m256 vkn = _mm256_set1_ps(k_next[col]);
+                                    __m256 vqn = _mm256_set1_ps(q_next[col]);
+                                    vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                                    vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                                    ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                                    ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int col = 0; col < head_dim; ++col) {
+                            __m256 vk = _mm256_set1_ps(k_t[col]);
+                            __m256 s0 = _mm256_load_ps(S + col * kRows);
+                            __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                            s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                            s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                            _mm256_store_ps(S + col * kRows,     s0);
+                            _mm256_store_ps(S + col * kRows + 8, s1);
+                            __m256 vkn = _mm256_set1_ps(k_next[col]);
+                            __m256 vqn = _mm256_set1_ps(q_next[col]);
+                            vp0 = _mm256_fmadd_ps(s0, vkn, vp0);
+                            vp1 = _mm256_fmadd_ps(s1, vkn, vp1);
+                            ov0 = _mm256_fmadd_ps(s0, vqn, ov0);
+                            ov1 = _mm256_fmadd_ps(s1, vqn, ov1);
+                        }
+                    }
+                } else {
+                    float * st_out = state_out + state_head_offset + r0;
+                    for (int col = 0; col < head_dim; ++col) {
+                        __m256 vk = _mm256_set1_ps(k_t[col]);
+                        __m256 s0 = _mm256_load_ps(S + col * kRows);
+                        __m256 s1 = _mm256_load_ps(S + col * kRows + 8);
+                        s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(s0, vd))));
+                        s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(s1, vd))));
+                        float * sr = st_out + col * head_dim;
+                        _mm256_storeu_ps(sr,     s0);
+                        _mm256_storeu_ps(sr + 8, s1);
+                    }
+                }
+            }
+        }
+    }
+
+    if (did_nt) {
+        _mm_sfence();
+    }
+}
+
+// Prompt processing fallback when total_heads % nth != 0: split over (head, block of kRows state rows).
 template <int head_dim>
 IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
@@ -2102,7 +2685,696 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
         }
     }
 }
+
+// ============================================================================
+// DeltaLog (arXiv:2608.15533): Deferred Rank-1 Materialization for Gated DeltaNet
+// Keeps S_base read-only across speculative decode rounds and stores only compact
+// rank-1 updates (decay, k, vn) per head (~24 KiB/head in L1D). Rollback on draft
+// rejection is a single integer decrement (0 bytes copied, 100% FP32 exact).
+// ============================================================================
+static inline int iqk_deltalog_cap_pad(int cap) {
+    return (cap + 15) & ~15;
+}
+
+static inline size_t iqk_deltalog_head_bytes(int head_dim, int cap) {
+    const int cp = iqk_deltalog_cap_pad(cap);
+    return (size_t)(cp + 2 * cap * head_dim) * sizeof(float);
+}
+
+static inline void iqk_deltalog_head_ptrs(void * buf, int h, int head_dim, int cap,
+        float ** decay_out, float ** k_out, float ** vn_out) {
+    const int cp = iqk_deltalog_cap_pad(cap);
+    const size_t hb = iqk_deltalog_head_bytes(head_dim, cap);
+    float * base = (float *)((char *)buf + IQK_DELTALOG_HDR_BYTES + (size_t)h * hb);
+    *decay_out = base;
+    *k_out     = base + cp;
+    *vn_out    = base + cp + (size_t)cap * head_dim;
+}
+
+static inline void iqk_deltalog_flush_head_avx2(float * st_head, int head_dim, int L,
+        const float * decay_log, const float * k_log, const float * vn_log) {
+    if (L <= 0) return;
+    float w[64];
+    float acc = 1.0f;
+    for (int j = L - 1; j >= 0; --j) {
+        w[j] = acc;
+        acc *= decay_log[j];
+    }
+    const __m256 vA_L = _mm256_set1_ps(acc);
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+    __m256 vn_w[64];
+    for (int r0 = 0; r0 < head_dim; r0 += 8) {
+        for (int j = 0; j < L; ++j) {
+            vn_w[j] = _mm256_mul_ps(_mm256_set1_ps(w[j]), _mm256_loadu_ps(vn_log + (size_t)j * head_dim + r0));
+        }
+        float * st = st_head + r0;
+        for (int col = 0; col < head_dim; ++col) {
+            __m256 s = _mm256_mul_ps(_mm256_loadu_ps(st + col * head_dim), vA_L);
+            for (int j = 0; j < L; ++j) {
+                s = _mm256_fmadd_ps(vn_w[j], _mm256_set1_ps(k_log[(size_t)j * head_dim + col]), s);
+            }
+            s = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s));
+            _mm256_storeu_ps(st + col * head_dim, s);
+        }
+    }
+}
+
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_deltalog_avx2(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, void * dlog_buf, int ith, int nth) {
+    auto * hdr = (iqk_deltalog_hdr *) dlog_buf;
+    const int total_heads = n_heads * n_seqs;
+    const int cap = hdr->cap;
+    const int L = hdr->len;
+    const bool do_flush = (L > 0 && (L + n_tokens > cap || hdr->base_ptr != state_in));
+    const int L_eff = do_flush ? 0 : L;
+    const float scale = 1.0f / sqrtf((float) head_dim);
+
+    const bool use_dyn_heads = (iqk_dn_dyn_head_enabled() != 0 && nth > 1 && g_iqk_tl_dyn_ctr != nullptr && total_heads >= nth * 2);
+    const int heads_per_thread = (total_heads + nth - 1) / nth;
+    const int h_start = ith * heads_per_thread;
+    const int h_end = std::min(total_heads, h_start + heads_per_thread);
+
+    alignas(32) float base_sk[8][head_dim];
+    alignas(32) float base_sq[8][head_dim];
+    alignas(32) float vp_buf[head_dim];
+    alignas(32) float ov_buf[head_dim];
+    float beta_p[8], decay_p[8], attn_p[8];
+    const float * q_ptrs[8];
+    const float * k_ptrs[8];
+    float w[64];
+
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+
+    int my_heads = 0;
+    int h_static = h_start;
+    for (;;) {
+        int h_idx;
+        if (use_dyn_heads) {
+            h_idx = g_iqk_tl_dyn_ctr->fetch_add(1, std::memory_order_relaxed);
+            if (h_idx >= total_heads) break;
+        } else {
+            if (h_static >= h_end) break;
+            h_idx = h_static++;
+        }
+        ++my_heads;
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const int qkv_head_offset_kq = batch_idx * (head_dim * n_tokens * n_heads / gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int g_batch_offset     = batch_idx * n_tokens * n_heads;
+        const int state_head_offset  = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
+        const int out_head_offset    = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim;
+        const int out_token_stride   = head_dim * n_heads;
+
+        float * decay_log = nullptr;
+        float * k_log     = nullptr;
+        float * vn_log    = nullptr;
+        iqk_deltalog_head_ptrs(dlog_buf, head_idx, head_dim, cap, &decay_log, &k_log, &vn_log);
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * q_t = q_data + qkv_head_offset_kq + t * head_dim;
+            const float * k_t = k_data + qkv_head_offset_kq + t * head_dim;
+            q_ptrs[t] = q_t;
+            k_ptrs[t] = k_t;
+            __m256 vqksum = _mm256_setzero_ps();
+            for (int i = 0; i < head_dim; i += 8) {
+                vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+            }
+            const float g_val    = g_data[g_batch_offset + t * n_heads + head_idx];
+            const float beta_raw = beta_data[g_batch_offset + t * n_heads + head_idx];
+            beta_p[t]  = 1.0f / (1.0f + expf(-beta_raw));
+            decay_p[t] = expf(fminf(g_val, 50.0f));
+            attn_p[t]  = hsum_float_8(vqksum) * scale;
+        }
+
+        // Compute log weights w[0..L-1] and cumulative decay A_L
+        float A_cur = 1.0f;
+        if (L > 0) {
+            float acc = 1.0f;
+            for (int j = L - 1; j >= 0; --j) {
+                w[j] = acc;
+                acc *= decay_log[j];
+            }
+            A_cur = acc;
+        }
+
+        // Single pass over S_base (read-only on fast path; fused fold+read on flush path!)
+        if (do_flush) {
+            const __m256 vA_L = _mm256_set1_ps(A_cur);
+            __m256 vn_w[64];
+            float * st_flush = (hdr->base_ptr != nullptr) ? (hdr->base_ptr + state_head_offset) : (state_out + state_head_offset);
+            if (hdr->base_ptr == state_in && n_tokens <= 6) {
+                // Fused single-pass flush + base_sk/base_sq computation!
+                for (int r0 = 0; r0 < head_dim; r0 += 8) {
+                    for (int j = 0; j < L; ++j) {
+                        vn_w[j] = _mm256_mul_ps(_mm256_set1_ps(w[j]), _mm256_loadu_ps(vn_log + (size_t)j * head_dim + r0));
+                    }
+                    __m256 bsk[6], bsq[6];
+                    for (int t = 0; t < n_tokens; ++t) {
+                        bsk[t] = _mm256_setzero_ps();
+                        bsq[t] = _mm256_setzero_ps();
+                    }
+                    float * st = st_flush + r0;
+                    for (int col = 0; col < head_dim; ++col) {
+                        __m256 s = _mm256_mul_ps(_mm256_loadu_ps(st + col * head_dim), vA_L);
+                        for (int j = 0; j < L; ++j) {
+                            s = _mm256_fmadd_ps(vn_w[j], _mm256_set1_ps(k_log[(size_t)j * head_dim + col]), s);
+                        }
+                        s = _mm256_max_ps(vmin, _mm256_min_ps(vmax, s));
+                        _mm256_storeu_ps(st + col * head_dim, s);
+                        for (int t = 0; t < n_tokens; ++t) {
+                            bsk[t] = _mm256_fmadd_ps(s, _mm256_set1_ps(k_ptrs[t][col]), bsk[t]);
+                            bsq[t] = _mm256_fmadd_ps(s, _mm256_set1_ps(q_ptrs[t][col]), bsq[t]);
+                        }
+                    }
+                    for (int t = 0; t < n_tokens; ++t) {
+                        _mm256_store_ps(base_sk[t] + r0, bsk[t]);
+                        _mm256_store_ps(base_sq[t] + r0, bsq[t]);
+                    }
+                }
+            } else {
+                iqk_deltalog_flush_head_avx2(st_flush, head_dim, L, decay_log, k_log, vn_log);
+                for (int r0 = 0; r0 < head_dim; r0 += 8) {
+                    const float * st = state_in + state_head_offset + r0;
+                    for (int t0 = 0; t0 < n_tokens; t0 += 6) {
+                        const int nt_sub = std::min(6, n_tokens - t0);
+                        __m256 bsk[6], bsq[6];
+                        for (int tt = 0; tt < nt_sub; ++tt) { bsk[tt] = _mm256_setzero_ps(); bsq[tt] = _mm256_setzero_ps(); }
+                        for (int col = 0; col < head_dim; ++col) {
+                            __m256 s = _mm256_loadu_ps(st + col * head_dim);
+                            for (int tt = 0; tt < nt_sub; ++tt) {
+                                bsk[tt] = _mm256_fmadd_ps(s, _mm256_set1_ps(k_ptrs[t0 + tt][col]), bsk[tt]);
+                                bsq[tt] = _mm256_fmadd_ps(s, _mm256_set1_ps(q_ptrs[t0 + tt][col]), bsq[tt]);
+                            }
+                        }
+                        for (int tt = 0; tt < nt_sub; ++tt) {
+                            _mm256_store_ps(base_sk[t0 + tt] + r0, bsk[tt]);
+                            _mm256_store_ps(base_sq[t0 + tt] + r0, bsq[tt]);
+                        }
+                    }
+                }
+            }
+            A_cur = 1.0f;
+        } else {
+            // FAST PATH (7/8 rounds): READ-ONLY pass over S_base! ZERO writes to S_base or saved_steps!
+            for (int r0 = 0; r0 < head_dim; r0 += 8) {
+                const float * st = state_in + state_head_offset + r0;
+                for (int t0 = 0; t0 < n_tokens; t0 += 6) {
+                    const int nt_sub = std::min(6, n_tokens - t0);
+                    __m256 bsk[6], bsq[6];
+                    for (int tt = 0; tt < nt_sub; ++tt) { bsk[tt] = _mm256_setzero_ps(); bsq[tt] = _mm256_setzero_ps(); }
+                    for (int col = 0; col < head_dim; ++col) {
+                        __m256 s = _mm256_loadu_ps(st + col * head_dim);
+                        for (int tt = 0; tt < nt_sub; ++tt) {
+                            bsk[tt] = _mm256_fmadd_ps(s, _mm256_set1_ps(k_ptrs[t0 + tt][col]), bsk[tt]);
+                            bsq[tt] = _mm256_fmadd_ps(s, _mm256_set1_ps(q_ptrs[t0 + tt][col]), bsq[tt]);
+                        }
+                    }
+                    for (int tt = 0; tt < nt_sub; ++tt) {
+                        _mm256_store_ps(base_sk[t0 + tt] + r0, bsk[tt]);
+                        _mm256_store_ps(base_sq[t0 + tt] + r0, bsq[tt]);
+                    }
+                }
+            }
+        }
+
+        // Pure L1-cache sequential recurrence over tokens t = 0..n_tokens-1
+        for (int t = 0; t < n_tokens; ++t) {
+            const int m = L_eff + t;
+            const float * k_t = k_ptrs[t];
+            const float * q_t = q_ptrs[t];
+            const __m256 vA = _mm256_set1_ps(A_cur);
+            for (int r = 0; r < head_dim; r += 8) {
+                _mm256_store_ps(vp_buf + r, _mm256_mul_ps(_mm256_load_ps(base_sk[t] + r), vA));
+                _mm256_store_ps(ov_buf + r, _mm256_mul_ps(_mm256_load_ps(base_sq[t] + r), vA));
+            }
+            for (int j = 0; j < m; ++j) {
+                const float * kj = k_log + (size_t)j * head_dim;
+                __m256 dk = _mm256_setzero_ps();
+                __m256 dq = _mm256_setzero_ps();
+                for (int c = 0; c < head_dim; c += 8) {
+                    __m256 vkj = _mm256_loadu_ps(kj + c);
+                    dk = _mm256_fmadd_ps(vkj, _mm256_loadu_ps(k_t + c), dk);
+                    dq = _mm256_fmadd_ps(vkj, _mm256_loadu_ps(q_t + c), dq);
+                }
+                const __m256 vck = _mm256_set1_ps(w[j] * hsum_float_8(dk));
+                const __m256 vcq = _mm256_set1_ps(w[j] * hsum_float_8(dq));
+                const float * vnj = vn_log + (size_t)j * head_dim;
+                for (int r = 0; r < head_dim; r += 8) {
+                    __m256 vvn = _mm256_loadu_ps(vnj + r);
+                    _mm256_store_ps(vp_buf + r, _mm256_fmadd_ps(vck, vvn, _mm256_load_ps(vp_buf + r)));
+                    _mm256_store_ps(ov_buf + r, _mm256_fmadd_ps(vcq, vvn, _mm256_load_ps(ov_buf + r)));
+                }
+            }
+
+            const float beta_val   = beta_p[t];
+            const float decay      = decay_p[t];
+            const float attn_score = attn_p[t];
+            const float * v_t      = v_data + batch_idx * vnb3 + head_idx * vnb2 + t * vnb1;
+            float * out_t          = out_data + out_head_offset + t * out_token_stride;
+            float * vn_dst         = vn_log + (size_t)m * head_dim;
+            float * k_dst          = k_log  + (size_t)m * head_dim;
+
+            const __m256 c_beta  = _mm256_set1_ps(beta_val);
+            const __m256 c_decay = _mm256_set1_ps(decay);
+            const __m256 c_scale = _mm256_set1_ps(scale);
+            const __m256 c_attn  = _mm256_set1_ps(attn_score);
+            for (int r = 0; r < head_dim; r += 8) {
+                __m256 vp = _mm256_load_ps(vp_buf + r);
+                __m256 ov = _mm256_load_ps(ov_buf + r);
+                __m256 vn = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + r), c_beta),
+                                          _mm256_mul_ps(_mm256_mul_ps(vp, c_beta), c_decay));
+                _mm256_storeu_ps(vn_dst + r, vn);
+                _mm256_storeu_ps(out_t  + r, _mm256_fmadd_ps(vn, c_attn, _mm256_mul_ps(_mm256_mul_ps(ov, c_decay), c_scale)));
+                _mm256_storeu_ps(k_dst  + r, _mm256_loadu_ps(k_t + r));
+            }
+            decay_log[m] = decay;
+            for (int j = 0; j < m; ++j) {
+                w[j] *= decay;
+            }
+            w[m] = 1.0f;
+            A_cur *= decay;
+        }
+    }
+
+    if (my_heads > 0) {
+#if defined(__clang__) || defined(__GNUC__)
+        const int finished = __atomic_fetch_add(&hdr->done_heads, my_heads, __ATOMIC_ACQ_REL) + my_heads;
+#else
+        const int finished = (int)_InterlockedExchangeAdd((volatile long *)&hdr->done_heads, my_heads) + my_heads;
 #endif
+        if (finished == total_heads) {
+            hdr->base_ptr = state_out;
+            hdr->prev_len = L_eff;
+            hdr->len      = L_eff + n_tokens;
+#if defined(__clang__) || defined(__GNUC__)
+            __atomic_store_n(&hdr->done_heads, 0, __ATOMIC_RELEASE);
+#else
+            _InterlockedExchange((volatile long *)&hdr->done_heads, 0);
+#endif
+        }
+    }
+}
+#endif
+
+extern "C" IQK_API size_t iqk_deltalog_bytes(int n_heads, int head_dim, int cap) {
+    const int cp = (cap + 15) & ~15;
+    const size_t hb = (size_t)(cp + 2 * cap * head_dim) * sizeof(float);
+    return (size_t)IQK_DELTALOG_HDR_BYTES + (size_t)n_heads * hb;
+}
+
+extern "C" IQK_API void iqk_deltalog_init(void * buf, int n_heads, int head_dim, int cap) {
+    if (!buf) return;
+    auto * hdr = (iqk_deltalog_hdr *) buf;
+    std::memset(hdr, 0, IQK_DELTALOG_HDR_BYTES);
+    hdr->magic    = IQK_DELTALOG_MAGIC;
+    hdr->cap      = cap;
+    hdr->len      = 0;
+    hdr->prev_len = 0;
+    hdr->n_heads  = n_heads;
+    hdr->head_dim = head_dim;
+    hdr->done_heads = 0;
+    hdr->base_ptr = nullptr;
+}
+
+extern "C" IQK_API void iqk_deltalog_reset_layer(void * buf) {
+    if (!buf) return;
+    auto * hdr = (iqk_deltalog_hdr *) buf;
+    if (hdr->magic == IQK_DELTALOG_MAGIC) {
+        hdr->len      = 0;
+        hdr->prev_len = 0;
+        hdr->done_heads = 0;
+    }
+}
+
+extern "C" IQK_API void iqk_deltalog_flush_layer(void * buf) {
+    if (!buf) return;
+    auto * hdr = (iqk_deltalog_hdr *) buf;
+    if (hdr->magic != IQK_DELTALOG_MAGIC || hdr->len <= 0 || hdr->base_ptr == nullptr) {
+        return;
+    }
+    const int n_heads  = hdr->n_heads;
+    const int head_dim = hdr->head_dim;
+    const int cap      = hdr->cap;
+    const int L        = hdr->len;
+    const int cp       = (cap + 15) & ~15;
+    const size_t hb    = (size_t)(cp + 2 * cap * head_dim) * sizeof(float);
+    for (int h = 0; h < n_heads; ++h) {
+        float * base = (float *)((char *)buf + IQK_DELTALOG_HDR_BYTES + (size_t)h * hb);
+        const float * decay_log = base;
+        const float * k_log     = base + cp;
+        const float * vn_log    = base + cp + (size_t)cap * head_dim;
+        float * st_head         = hdr->base_ptr + (size_t)h * head_dim * head_dim;
+#if defined __AVX2__ && !defined __AVX512F__
+        iqk_deltalog_flush_head_avx2(st_head, head_dim, L, decay_log, k_log, vn_log);
+#else
+        float w[64];
+        float acc = 1.0f;
+        for (int j = L - 1; j >= 0; --j) { w[j] = acc; acc *= decay_log[j]; }
+        for (int col = 0; col < head_dim; ++col) {
+            float * st = st_head + (size_t)col * head_dim;
+            for (int r = 0; r < head_dim; ++r) {
+                float s = st[r] * acc;
+                for (int j = 0; j < L; ++j) {
+                    s += (w[j] * k_log[(size_t)j * head_dim + col]) * vn_log[(size_t)j * head_dim + r];
+                }
+                if (s < -1e6f) s = -1e6f;
+                if (s >  1e6f) s =  1e6f;
+                st[r] = s;
+            }
+        }
+#endif
+    }
+    hdr->len      = 0;
+    hdr->prev_len = 0;
+    hdr->done_heads = 0;
+}
+
+#if defined __AVX2__ && !defined __AVX512F__
+// Chunkwise WY Parallel Gated DeltaNet (arXiv:2412.06464) for PP (n_tokens >= 32, !saved_steps).
+// Converts 32 sequential S-matrix passes into 1 fused read pass (S @ [K^T, Q^T]) + 1 rank-C update pass!
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_wy_avx2(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, int ith, int nth) {
+    constexpr int C = 32;
+    const int total_heads = n_heads * n_seqs;
+    const int heads_per_thread = (total_heads + nth - 1) / nth;
+    const int h_start = ith * heads_per_thread;
+    const int h_end = std::min(total_heads, h_start + heads_per_thread);
+
+    static int g_dn_dyn = -1;
+    if (g_dn_dyn < 0) {
+        const char * e = std::getenv("GGML_DN_DYN_HEAD");
+        g_dn_dyn = (e != nullptr) ? std::atoi(e) : 1;
+    }
+    const bool use_dyn = (g_dn_dyn != 0 && g_iqk_tl_dyn_ctr != nullptr && nth > 1);
+    const float scale = 1.0f / sqrtf((float) head_dim);
+    const __m256 vmin = _mm256_set1_ps(-1e6f);
+    const __m256 vmax = _mm256_set1_ps( 1e6f);
+
+    struct WyScratch {
+        alignas(32) float S_loc[head_dim * head_dim];
+        alignas(32) float M0[C][head_dim];
+        alignas(32) float M1[C][head_dim];
+        alignas(32) float VN[C][head_dim];
+        alignas(32) float K_dec_T[head_dim][C];
+        float L_mat[C][C];
+        float P_mat[C][C];
+    };
+    thread_local WyScratch sc;
+    float * S_loc = sc.S_loc;
+    auto & M0 = sc.M0;
+    auto & M1 = sc.M1;
+    auto & VN = sc.VN;
+    auto & K_dec_T = sc.K_dec_T;
+    auto & L_mat = sc.L_mat;
+    auto & P_mat = sc.P_mat;
+    float g_cum[C], d_cum[C], beta_c[C];
+
+    int h_static = h_start;
+    for (;;) {
+        int h_idx;
+        if (use_dyn) {
+            h_idx = g_iqk_tl_dyn_ctr->fetch_add(1, std::memory_order_relaxed);
+            if (h_idx >= total_heads) break;
+        } else {
+            if (h_static >= h_end) break;
+            h_idx = h_static++;
+        }
+        const int batch_idx   = h_idx / n_heads;
+        const int head_idx    = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+
+        const int qkv_head_offset_kq = batch_idx * (head_dim * n_tokens * n_heads / gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int g_batch_offset     = batch_idx * n_tokens * n_heads;
+        const int state_head_offset  = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
+        const int out_head_offset    = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim;
+        const int out_token_stride   = head_dim * n_heads;
+
+        // Keep head's 64 KiB state in aligned L2-resident local buffer during the entire PP pass
+        std::memcpy(S_loc, state_in + state_head_offset, sizeof(sc.S_loc));
+
+        for (int t0 = 0; t0 < n_tokens; t0 += C) {
+            const int nc = std::min(C, n_tokens - t0);
+            const float * k_base = k_data + qkv_head_offset_kq + t0 * head_dim;
+            const float * q_base = q_data + qkv_head_offset_kq + t0 * head_dim;
+
+            bool wy_safe = (nc >= 8);
+            float g_acc = 0.0f;
+            for (int t = 0; t < nc; ++t) {
+                const float g_val = g_data[g_batch_offset + (t0 + t) * n_heads + head_idx];
+                if (g_val > 0.5f || g_val < -60.0f || !(g_val == g_val)) { wy_safe = false; break; }
+                g_acc += g_val;
+                g_cum[t]  = g_acc;
+                d_cum[t]  = expf(g_acc);
+                const float beta_raw = beta_data[g_batch_offset + (t0 + t) * n_heads + head_idx];
+                beta_c[t] = 1.0f / (1.0f + expf(-beta_raw));
+            }
+
+            if (!wy_safe) {
+                // Exact sequential fallback for tiny tail or positive-decay edge case
+                for (int t = 0; t < nc; ++t) {
+                    const float * q_t = q_base + t * head_dim;
+                    const float * k_t = k_base + t * head_dim;
+                    const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + (t0 + t) * vnb1;
+                    float * out_t     = out_data + out_head_offset + (t0 + t) * out_token_stride;
+                    __m256 vqksum = _mm256_setzero_ps();
+                    for (int i = 0; i < head_dim; i += 8) {
+                        vqksum = _mm256_fmadd_ps(_mm256_loadu_ps(k_t + i), _mm256_loadu_ps(q_t + i), vqksum);
+                    }
+                    const float g_val    = g_data[g_batch_offset + (t0 + t) * n_heads + head_idx];
+                    const float beta_val = 1.0f / (1.0f + expf(-beta_data[g_batch_offset + (t0 + t) * n_heads + head_idx]));
+                    const float decay    = expf(fminf(g_val, 50.0f));
+                    const float attn_sc  = hsum_float_8(vqksum) * scale;
+                    const __m256 vd = _mm256_set1_ps(decay);
+                    const __m256 cb = _mm256_set1_ps(beta_val);
+                    const __m256 cs = _mm256_set1_ps(scale);
+                    const __m256 ca = _mm256_set1_ps(attn_sc);
+                    for (int r0 = 0; r0 < head_dim; r0 += 16) {
+                        __m256 vp0 = _mm256_setzero_ps(), vp1 = _mm256_setzero_ps();
+                        __m256 ov0 = _mm256_setzero_ps(), ov1 = _mm256_setzero_ps();
+                        for (int col = 0; col < head_dim; ++col) {
+                            const float * sr = S_loc + col * head_dim + r0;
+                            __m256 s0 = _mm256_load_ps(sr);
+                            __m256 s1 = _mm256_load_ps(sr + 8);
+                            __m256 vk = _mm256_set1_ps(k_t[col]);
+                            __m256 vq = _mm256_set1_ps(q_t[col]);
+                            vp0 = _mm256_fmadd_ps(s0, vk, vp0);
+                            vp1 = _mm256_fmadd_ps(s1, vk, vp1);
+                            ov0 = _mm256_fmadd_ps(s0, vq, ov0);
+                            ov1 = _mm256_fmadd_ps(s1, vq, ov1);
+                        }
+                        __m256 vn0 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + r0),     cb), _mm256_mul_ps(_mm256_mul_ps(vp0, cb), vd));
+                        __m256 vn1 = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(v_t + r0 + 8), cb), _mm256_mul_ps(_mm256_mul_ps(vp1, cb), vd));
+                        _mm256_storeu_ps(out_t + r0,     _mm256_fmadd_ps(vn0, ca, _mm256_mul_ps(_mm256_mul_ps(ov0, vd), cs)));
+                        _mm256_storeu_ps(out_t + r0 + 8, _mm256_fmadd_ps(vn1, ca, _mm256_mul_ps(_mm256_mul_ps(ov1, vd), cs)));
+                        for (int col = 0; col < head_dim; ++col) {
+                            float * sr = S_loc + col * head_dim + r0;
+                            __m256 vk = _mm256_set1_ps(k_t[col]);
+                            __m256 s0 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(_mm256_load_ps(sr),     vd))));
+                            __m256 s1 = _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(_mm256_load_ps(sr + 8), vd))));
+                            _mm256_store_ps(sr,     s0);
+                            _mm256_store_ps(sr + 8, s1);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // STEP 1: Fused 1-pass GEMM M0 = S_loc @ K^T, M1 = S_loc @ Q^T
+            // 8 rows x 4 tokens (8 YMM accumulators: 8 FMAs per 1 load of S_loc, zero spills!)
+            for (int r0 = 0; r0 < head_dim; r0 += 8) {
+                int tb = 0;
+                for (; tb + 4 <= nc; tb += 4) {
+                    const float * kt0 = k_base + (tb + 0) * head_dim;
+                    const float * kt1 = k_base + (tb + 1) * head_dim;
+                    const float * kt2 = k_base + (tb + 2) * head_dim;
+                    const float * kt3 = k_base + (tb + 3) * head_dim;
+                    const float * qt0 = q_base + (tb + 0) * head_dim;
+                    const float * qt1 = q_base + (tb + 1) * head_dim;
+                    const float * qt2 = q_base + (tb + 2) * head_dim;
+                    const float * qt3 = q_base + (tb + 3) * head_dim;
+                    __m256 mk0 = _mm256_setzero_ps(), mk1 = _mm256_setzero_ps();
+                    __m256 mk2 = _mm256_setzero_ps(), mk3 = _mm256_setzero_ps();
+                    __m256 mq0 = _mm256_setzero_ps(), mq1 = _mm256_setzero_ps();
+                    __m256 mq2 = _mm256_setzero_ps(), mq3 = _mm256_setzero_ps();
+                    for (int col = 0; col < head_dim; ++col) {
+                        __m256 s = _mm256_load_ps(S_loc + col * head_dim + r0);
+                        mk0 = _mm256_fmadd_ps(s, _mm256_set1_ps(kt0[col]), mk0);
+                        mk1 = _mm256_fmadd_ps(s, _mm256_set1_ps(kt1[col]), mk1);
+                        mk2 = _mm256_fmadd_ps(s, _mm256_set1_ps(kt2[col]), mk2);
+                        mk3 = _mm256_fmadd_ps(s, _mm256_set1_ps(kt3[col]), mk3);
+                        mq0 = _mm256_fmadd_ps(s, _mm256_set1_ps(qt0[col]), mq0);
+                        mq1 = _mm256_fmadd_ps(s, _mm256_set1_ps(qt1[col]), mq1);
+                        mq2 = _mm256_fmadd_ps(s, _mm256_set1_ps(qt2[col]), mq2);
+                        mq3 = _mm256_fmadd_ps(s, _mm256_set1_ps(qt3[col]), mq3);
+                    }
+                    _mm256_store_ps(M0[tb + 0] + r0, mk0);
+                    _mm256_store_ps(M0[tb + 1] + r0, mk1);
+                    _mm256_store_ps(M0[tb + 2] + r0, mk2);
+                    _mm256_store_ps(M0[tb + 3] + r0, mk3);
+                    _mm256_store_ps(M1[tb + 0] + r0, mq0);
+                    _mm256_store_ps(M1[tb + 1] + r0, mq1);
+                    _mm256_store_ps(M1[tb + 2] + r0, mq2);
+                    _mm256_store_ps(M1[tb + 3] + r0, mq3);
+                }
+                for (; tb < nc; ++tb) {
+                    const float * kt = k_base + tb * head_dim;
+                    const float * qt = q_base + tb * head_dim;
+                    __m256 mk = _mm256_setzero_ps();
+                    __m256 mq = _mm256_setzero_ps();
+                    for (int col = 0; col < head_dim; ++col) {
+                        __m256 s = _mm256_load_ps(S_loc + col * head_dim + r0);
+                        mk = _mm256_fmadd_ps(s, _mm256_set1_ps(kt[col]), mk);
+                        mq = _mm256_fmadd_ps(s, _mm256_set1_ps(qt[col]), mq);
+                    }
+                    _mm256_store_ps(M0[tb] + r0, mk);
+                    _mm256_store_ps(M1[tb] + r0, mq);
+                }
+            }
+
+            // STEP 2: Intra-chunk Gram matrices L[t][j] (j<t) and P[t][j] (j<=t) in L1D
+            for (int t = 0; t < nc; ++t) {
+                const float * kt = k_base + t * head_dim;
+                const float * qt = q_base + t * head_dim;
+                for (int j = 0; j < t; ++j) {
+                    const float * kj = k_base + j * head_dim;
+                    __m256 dk0 = _mm256_setzero_ps(), dk1 = _mm256_setzero_ps();
+                    __m256 dq0 = _mm256_setzero_ps(), dq1 = _mm256_setzero_ps();
+                    for (int i = 0; i < head_dim; i += 16) {
+                        __m256 kj0 = _mm256_loadu_ps(kj + i);
+                        __m256 kj1 = _mm256_loadu_ps(kj + i + 8);
+                        dk0 = _mm256_fmadd_ps(kj0, _mm256_loadu_ps(kt + i),     dk0);
+                        dk1 = _mm256_fmadd_ps(kj1, _mm256_loadu_ps(kt + i + 8), dk1);
+                        dq0 = _mm256_fmadd_ps(kj0, _mm256_loadu_ps(qt + i),     dq0);
+                        dq1 = _mm256_fmadd_ps(kj1, _mm256_loadu_ps(qt + i + 8), dq1);
+                    }
+                    const float e_tj = expf(g_cum[t] - g_cum[j]);
+                    L_mat[t][j] = beta_c[t] * e_tj * hsum_float_8(_mm256_add_ps(dk0, dk1));
+                    P_mat[t][j] = scale     * e_tj * hsum_float_8(_mm256_add_ps(dq0, dq1));
+                }
+                {
+                    __m256 dq0 = _mm256_setzero_ps(), dq1 = _mm256_setzero_ps();
+                    for (int i = 0; i < head_dim; i += 16) {
+                        dq0 = _mm256_fmadd_ps(_mm256_loadu_ps(kt + i),     _mm256_loadu_ps(qt + i),     dq0);
+                        dq1 = _mm256_fmadd_ps(_mm256_loadu_ps(kt + i + 8), _mm256_loadu_ps(qt + i + 8), dq1);
+                    }
+                    P_mat[t][t] = scale * hsum_float_8(_mm256_add_ps(dq0, dq1));
+                }
+            }
+
+            // STEP 3: Exact L1D forward substitution for VN[t] and out[t]
+            for (int t = 0; t < nc; ++t) {
+                const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + (t0 + t) * vnb1;
+                float * out_t     = out_data + out_head_offset + (t0 + t) * out_token_stride;
+                const __m256 vb   = _mm256_set1_ps(beta_c[t]);
+                const __m256 vbd  = _mm256_set1_ps(beta_c[t] * d_cum[t]);
+                const __m256 vsd  = _mm256_set1_ps(scale * d_cum[t]);
+                for (int r = 0; r < head_dim; r += 16) {
+                    __m256 vn0 = _mm256_fnmadd_ps(_mm256_load_ps(M0[t] + r),     vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t + r),     vb));
+                    __m256 vn1 = _mm256_fnmadd_ps(_mm256_load_ps(M0[t] + r + 8), vbd, _mm256_mul_ps(_mm256_loadu_ps(v_t + r + 8), vb));
+                    __m256 ov0 = _mm256_mul_ps(_mm256_load_ps(M1[t] + r),     vsd);
+                    __m256 ov1 = _mm256_mul_ps(_mm256_load_ps(M1[t] + r + 8), vsd);
+                    for (int j = 0; j < t; ++j) {
+                        __m256 vj0 = _mm256_load_ps(VN[j] + r);
+                        __m256 vj1 = _mm256_load_ps(VN[j] + r + 8);
+                        __m256 vl  = _mm256_set1_ps(L_mat[t][j]);
+                        __m256 vp  = _mm256_set1_ps(P_mat[t][j]);
+                        vn0 = _mm256_fnmadd_ps(vj0, vl, vn0);
+                        vn1 = _mm256_fnmadd_ps(vj1, vl, vn1);
+                        ov0 = _mm256_fmadd_ps(vj0, vp, ov0);
+                        ov1 = _mm256_fmadd_ps(vj1, vp, ov1);
+                    }
+                    _mm256_store_ps(VN[t] + r,     vn0);
+                    _mm256_store_ps(VN[t] + r + 8, vn1);
+                    __m256 vpt = _mm256_set1_ps(P_mat[t][t]);
+                    _mm256_storeu_ps(out_t + r,     _mm256_fmadd_ps(vn0, vpt, ov0));
+                    _mm256_storeu_ps(out_t + r + 8, _mm256_fmadd_ps(vn1, vpt, ov1));
+                }
+            }
+
+            // STEP 4: Rank-C update S_loc = d_tot * S_loc + VN^T @ K_dec
+            // Pack K_dec_T[col][j] = exp(g_cum[nc-1] - g_cum[j]) * k[j][col]
+            const float g_end = g_cum[nc - 1];
+            for (int j = 0; j < nc; ++j) {
+                const float e_end = expf(g_end - g_cum[j]);
+                const float * kj  = k_base + j * head_dim;
+                for (int col = 0; col < head_dim; ++col) {
+                    K_dec_T[col][j] = e_end * kj[col];
+                }
+            }
+            const __m256 vd_tot = _mm256_set1_ps(d_cum[nc - 1]);
+            // Pair columns to reuse each VN load twice. Eight independent
+            // accumulators hide FMA latency. Keep j order and clipping intact.
+            static const bool pair_cols = [] {
+                const char * env = std::getenv("GGML_PP_WY_PAIR");
+                return env != nullptr && std::atoi(env) != 0;
+            }();
+            if (pair_cols) {
+                static_assert(head_dim % 32 == 0, "WY row tile");
+                for (int col = 0; col < head_dim; col += 2) {
+                    float * a = S_loc + col * head_dim;
+                    float * b = a + head_dim;
+                    for (int r = 0; r < head_dim; r += 32) {
+                        __m256 x[4], y[4];
+                        for (int u = 0; u < 4; ++u) {
+                            x[u] = _mm256_mul_ps(_mm256_load_ps(a+r+8*u), vd_tot);
+                            y[u] = _mm256_mul_ps(_mm256_load_ps(b+r+8*u), vd_tot);
+                        }
+                        for (int j = 0; j < nc; ++j) {
+                            const __m256 ka = _mm256_set1_ps(K_dec_T[col][j]);
+                            const __m256 kb = _mm256_set1_ps(K_dec_T[col+1][j]);
+                            for (int u = 0; u < 4; ++u) {
+                                const __m256 v = _mm256_load_ps(VN[j]+r+8*u);
+                                x[u] = _mm256_fmadd_ps(v, ka, x[u]);
+                                y[u] = _mm256_fmadd_ps(v, kb, y[u]);
+                            }
+                        }
+                        for (int u = 0; u < 4; ++u) {
+                            _mm256_store_ps(a+r+8*u, _mm256_max_ps(vmin, _mm256_min_ps(vmax, x[u])));
+                            _mm256_store_ps(b+r+8*u, _mm256_max_ps(vmin, _mm256_min_ps(vmax, y[u])));
+                        }
+                    }
+                }
+                continue;
+            }
+            for (int col = 0; col < head_dim; ++col) {
+                float * s_col = S_loc + col * head_dim;
+                const float * kd = K_dec_T[col];
+                for (int r = 0; r < head_dim; r += 32) {
+                    __m256 s0 = _mm256_mul_ps(_mm256_load_ps(s_col + r),      vd_tot);
+                    __m256 s1 = _mm256_mul_ps(_mm256_load_ps(s_col + r + 8),  vd_tot);
+                    __m256 s2 = _mm256_mul_ps(_mm256_load_ps(s_col + r + 16), vd_tot);
+                    __m256 s3 = _mm256_mul_ps(_mm256_load_ps(s_col + r + 24), vd_tot);
+                    for (int j = 0; j < nc; ++j) {
+                        __m256 vk = _mm256_set1_ps(kd[j]);
+                        const float * vnj = VN[j] + r;
+                        s0 = _mm256_fmadd_ps(_mm256_load_ps(vnj),      vk, s0);
+                        s1 = _mm256_fmadd_ps(_mm256_load_ps(vnj + 8),  vk, s1);
+                        s2 = _mm256_fmadd_ps(_mm256_load_ps(vnj + 16), vk, s2);
+                        s3 = _mm256_fmadd_ps(_mm256_load_ps(vnj + 24), vk, s3);
+                    }
+                    _mm256_store_ps(s_col + r,      _mm256_max_ps(vmin, _mm256_min_ps(vmax, s0)));
+                    _mm256_store_ps(s_col + r + 8,  _mm256_max_ps(vmin, _mm256_min_ps(vmax, s1)));
+                    _mm256_store_ps(s_col + r + 16, _mm256_max_ps(vmin, _mm256_min_ps(vmax, s2)));
+                    _mm256_store_ps(s_col + r + 24, _mm256_max_ps(vmin, _mm256_min_ps(vmax, s3)));
+                }
+            }
+        }
+
+        std::memcpy(state_out + state_head_offset, S_loc, sizeof(sc.S_loc));
+    }
+}
+#endif
+
 template <int head_dim>
 void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
@@ -2114,6 +3386,38 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
     return;
 #endif
 #if defined __AVX2__ && !defined __AVX512F__
+    if (saved_steps != nullptr && state_step_stride == 0 && n_seqs == 1 && n_tokens >= 1 && n_tokens <= 8 && state_out == state_in) {
+        const auto * hdr = (const iqk_deltalog_hdr *) saved_steps;
+        if (hdr->magic == IQK_DELTALOG_MAGIC && hdr->head_dim == head_dim && hdr->n_heads == n_heads && hdr->cap <= 64) {
+            iqk_fused_delta_net_deltalog_avx2<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, (void *) saved_steps, ith, nth);
+            return;
+        }
+    }
+    if (saved_steps == nullptr && n_tokens >= 32 && head_dim == 128) {
+        static int g_dn_wy = -1;
+        if (g_dn_wy < 0) {
+            const char * e = std::getenv("GGML_DN_WY");
+            g_dn_wy = (e != nullptr) ? std::atoi(e) : 1;
+        }
+        if (g_dn_wy != 0) {
+            iqk_fused_delta_net_wy_avx2<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
+            return;
+        }
+    }
+    {
+        static int g_dn_opt = -1;
+        if (g_dn_opt < 0) {
+            const char * e = std::getenv("GGML_DN_OPT");
+            g_dn_opt = (e != nullptr) ? std::atoi(e) : 1;
+        }
+        if (g_dn_opt != 0 && ((n_heads * n_seqs) % nth == 0 || n_tokens < 32 || saved_steps != nullptr)) {
+            iqk_fused_delta_net_avx2_fused<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
+            return;
+        }
+    }
     if (n_tokens >= 32 && !saved_steps) {
         iqk_fused_delta_net_rows<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
                 q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
@@ -2252,17 +3556,34 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
             auto vd = _mm256_set1_ps(decay);
             auto vmin = _mm256_set1_ps(-1e6f);
             auto vmax = _mm256_set1_ps( 1e6f);
-            for (int col = 0; col < head_dim; ++col) {
-                auto vk = _mm256_set1_ps(k_t[col]);
-                for (int row = 0; row < head_dim; row += 8) {
-                    auto vs = _mm256_loadu_ps(state + col * head_dim + row);
-                    auto vn = _mm256_loadu_ps(v_new_buf + row);
-                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
-                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
-                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
-                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
-                    _mm256_storeu_ps(state + col * head_dim + row, vs);
+            float * this_state = (saved_steps && t + 1 < n_tokens)
+                ? (saved_steps + state_head_offset + t * state_step_stride)
+                : nullptr;
+            if (this_state) {
+                for (int col = 0; col < head_dim; ++col) {
+                    auto vk = _mm256_set1_ps(k_t[col]);
+                    float * s_row = state + col * head_dim;
+                    float * sv_row = this_state + col * head_dim;
+                    for (int row = 0; row < head_dim; row += 8) {
+                        auto vs = _mm256_loadu_ps(s_row + row);
+                        auto vn = _mm256_loadu_ps(v_new_buf + row);
+                        vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
+                        vs = _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs));
+                        _mm256_storeu_ps(s_row + row, vs);
+                        _mm256_storeu_ps(sv_row + row, vs);
+                    }
+                }
+            } else {
+                for (int col = 0; col < head_dim; ++col) {
+                    auto vk = _mm256_set1_ps(k_t[col]);
+                    float * s_row = state + col * head_dim;
+                    for (int row = 0; row < head_dim; row += 8) {
+                        auto vs = _mm256_loadu_ps(s_row + row);
+                        auto vn = _mm256_loadu_ps(v_new_buf + row);
+                        vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
+                        vs = _mm256_max_ps(vmin, _mm256_min_ps(vmax, vs));
+                        _mm256_storeu_ps(s_row + row, vs);
+                    }
                 }
             }
 #else
@@ -2274,13 +3595,19 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                     state[row + col * head_dim] = fminf(fmaxf(s, -1e6f), 1e6f);
                 }
             }
-#endif
-#endif
-
             if (saved_steps && t + 1 < n_tokens) {
                 float * this_state = saved_steps + state_head_offset + t * state_step_stride;
                 std::memcpy(this_state, state, head_dim * head_dim * sizeof(float));
             }
+#endif
+#endif
+
+#ifdef __AVX512F__
+            if (saved_steps && t + 1 < n_tokens) {
+                float * this_state = saved_steps + state_head_offset + t * state_step_stride;
+                std::memcpy(this_state, state, head_dim * head_dim * sizeof(float));
+            }
+#endif
         }
     }
 }
@@ -3170,6 +4497,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
 #include "ggml-impl.h"
 
+extern "C" IQK_API void iqk_set_dyn_chunk_ctr(void *) {}
+
 extern "C" IQK_API bool iqk_mul_mat(int, long, long, long, int, const void *, long, int, const void *, long, float *, long, int, int) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
@@ -3206,6 +4535,11 @@ bool iqk_fused_delta_net(int, int, int, int, int, int,
         const float *, float *, float *, float *, int, int, int) {
     return false;
 }
+
+extern "C" IQK_API size_t iqk_deltalog_bytes(int, int, int) { return 0; }
+extern "C" IQK_API void   iqk_deltalog_init(void *, int, int, int) {}
+extern "C" IQK_API void   iqk_deltalog_flush_layer(void *) {}
+extern "C" IQK_API void   iqk_deltalog_reset_layer(void *) {}
 
 bool iqk_indexer_topk(struct ggml_tensor *, void *, barrier_t, void *, int, int) {
     return false;

@@ -1377,6 +1377,10 @@ add_library(ggml
             ggml-backend.cpp
             ggml-moe-prefetch.cpp
             ggml-moe-prefetch.h
+            ggml-moe-dio.cpp
+            ggml-moe-dio.h
+            ggml-exfold.cpp
+            ggml-exfold.h
             ggml-quants.c
             ggml-quants.h
             ggml-utils.h

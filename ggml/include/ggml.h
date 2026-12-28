@@ -1212,6 +1212,15 @@ extern "C" {
             float                 scale,
             enum ggml_unary_op    unary_op);
 
+    GGML_API struct ggml_tensor * ggml_multi_add_unary_scale_mm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * lo,
+            struct ggml_tensor  * xn,
+            int                   nadd,
+            float                 scale,
+            enum ggml_unary_op    unary_op);
+
     // Source may be F32, F16, or a supported quantized type; output is always F32.
     GGML_API struct ggml_tensor * ggml_hadamard(
             struct ggml_context * ctx,

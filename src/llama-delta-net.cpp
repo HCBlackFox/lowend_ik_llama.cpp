@@ -275,12 +275,23 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
     ggml_build_forward_expand(gf, beta);
     ggml_build_forward_expand(gf, alpha);
 
-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, ssm_dt);
-    cb(alpha_biased, "alpha_biased", il);
-    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
-    cb(alpha_softplus, "a_softplus", il);
-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, ssm_a);
-    cb(gate, "gate", il);
+    static const bool dn_fuse = []() {
+        const char * e = std::getenv("GGML_QWEN4_FUSE");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    ggml_tensor * gate = nullptr;
+    if (dn_fuse) {
+        gate = ggml_fma(ctx0, alpha, ssm_dt, ssm_a);
+        gate->op_params[0] = 2; // fused softplus(alpha + ssm_dt) * ssm_a (-60 barriers/pass)
+        cb(gate, "gate", il);
+    } else {
+        ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, ssm_dt);
+        cb(alpha_biased, "alpha_biased", il);
+        ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+        cb(alpha_softplus, "a_softplus", il);
+        gate = ggml_mul(ctx0, alpha_softplus, ssm_a);
+        cb(gate, "gate", il);
+    }
 
     return {beta, gate};
 }
@@ -395,12 +406,8 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     ggml_tensor * new_conv_states = ggml_view_2d(ctx0, conv_output_raw, ssm_d_conv - 1, conv_dim,
             ssm_d_conv * ggml_element_size(conv_output_raw),
             (1 + conv_dim * n_tok) * ggml_element_size(conv_output_raw));
-    auto new_conv_states_cont = ggml_cont(ctx0, new_conv_states);
-    cb(new_conv_states_cont, "new_conv_states_cont", il);
-    ggml_tensor * new_conv_flat = ggml_reshape_2d(ctx0, new_conv_states_cont, conv_state_dim, 1);
     ggml_tensor * new_ssm_flat  = ggml_reshape_2d(ctx0, new_state, ssm_state_dim, 1);
-    ggml_tensor * conv_state_dst = ggml_view_2d(ctx0, state_dst, conv_state_dim, 1, state_row_size, 0);
-    ggml_tensor * ssm_dst        = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
+    ggml_tensor * ssm_dst       = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
             conv_state_dim * ggml_element_size(state_dst));
 
     // expand this one first: ggml_delta_net_find_state_cpy() matches this copy only while nothing
@@ -409,7 +416,22 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     cb(ssm_cpy, "ssm_state_cpy", il);
     ggml_build_forward_expand(gf, ssm_cpy);
 
-    auto conv_cpy = ggml_cpy(ctx0, new_conv_flat, conv_state_dst);
+    static const bool dn_fuse_cpy = []() {
+        const char * e = std::getenv("GGML_QWEN4_FUSE");
+        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+    }();
+    ggml_tensor * conv_cpy = nullptr;
+    if (dn_fuse_cpy) {
+        ggml_tensor * conv_state_dst2d = ggml_view_2d(ctx0, state_dst, ssm_d_conv - 1, conv_dim,
+                (ssm_d_conv - 1) * ggml_element_size(state_dst), 0);
+        conv_cpy = ggml_cpy(ctx0, new_conv_states, conv_state_dst2d);
+    } else {
+        auto new_conv_states_cont = ggml_cont(ctx0, new_conv_states);
+        cb(new_conv_states_cont, "new_conv_states_cont", il);
+        ggml_tensor * new_conv_flat = ggml_reshape_2d(ctx0, new_conv_states_cont, conv_state_dim, 1);
+        ggml_tensor * conv_state_dst = ggml_view_2d(ctx0, state_dst, conv_state_dim, 1, state_row_size, 0);
+        conv_cpy = ggml_cpy(ctx0, new_conv_flat, conv_state_dst);
+    }
     cb(conv_cpy, "conv_state_cpy", il);
     ggml_build_forward_expand(gf, conv_cpy);
 

@@ -710,12 +710,12 @@ void save_train_state_gguf(struct gguf_context * fctx, struct train_state * trai
 }
 
 
-struct llama_file {
+struct train_llama_file {
     // use FILE * so we don't have to re-open the file to mmap
     FILE * fp;
     size_t size;
 
-    llama_file(const char * fname, const char * mode) {
+    train_llama_file(const char * fname, const char * mode) {
         fp = std::fopen(fname, mode);
         if (fp == NULL) {
             size = 0;
@@ -786,7 +786,7 @@ struct llama_file {
         write_raw(&val, sizeof(val));
     }
 
-    ~llama_file() {
+    ~train_llama_file() {
         if (fp) {
             std::fclose(fp);
         }
@@ -830,7 +830,7 @@ size_t tokenize_file(
         std::vector<llama_token> & out_tokens,
         std::vector<size_t>      & out_samples_begin,
         std::vector<size_t>      & out_samples_size) {
-    struct llama_file f(filename, "rb");
+    struct train_llama_file f(filename, "rb");
 
     if (f.size == 0) {
         out_tokens.clear();

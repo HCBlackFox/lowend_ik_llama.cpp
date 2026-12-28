@@ -360,6 +360,8 @@ struct llama_kv_cache {
     // n_threads: batch threads, used by --numa shard to place checkpoints by writer head range
     bool per_step_alloc(const llama_model & model, int max_tokens, int n_threads = 0);
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
+    void deltalog_flush_all();
+    void deltalog_reset_all();
 
     ~llama_kv_cache() {
 #ifdef GGML_NUMA_SHARD
@@ -477,6 +479,7 @@ struct llama_context {
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
     float * logits      = nullptr;
+    int32_t logits_n_vocab = 0; // actual row width produced by last decode (<= n_vocab for MTP shortlist)
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
     size_t  output_size = 0; // capacity (of tokens positions) for the output buffers

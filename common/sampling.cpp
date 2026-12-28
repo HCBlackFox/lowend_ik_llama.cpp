@@ -5,6 +5,8 @@
 #include "speculative.h"
 #include "reasoning-budget.cpp"
 
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <random>
 #include <unordered_map>
@@ -973,16 +975,38 @@ inline void update_logit_bias(struct common_sampler * gsmpl, positional_ban_set 
     }
 }
 
+static inline float common_spec_lenient_p() {
+    static float g_val = -1.0f;
+    if (g_val < 0.0f) {
+        const char * e = std::getenv("GGML_SPEC_LENIENT_P");
+        g_val = (e != nullptr) ? std::strtof(e, nullptr) : 0.0f;
+        if (!(g_val > 0.0f && g_val < 1.0f)) g_val = 0.0f;
+    }
+    return g_val;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const std::vector<llama_token> & draft, bool grammar_first, positional_ban_set * positional_ban) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
+    const float lenient_p = common_spec_lenient_p();
+    const int n_vocab = llama_n_vocab(llama_get_model(ctx));
     std::vector<llama_token> result;
     result.reserve(idxs.size());
     auto old_bias = gsmpl->params.logit_bias;
     size_t i = 0;
     for (; i < draft.size(); i++) {
         update_logit_bias(gsmpl, positional_ban, i);
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (draft[i] != id && lenient_p > 0.0f && !grammar_first && gsmpl->grammar == nullptr &&
+                positional_ban == nullptr && draft[i] >= 0 && draft[i] < n_vocab && id >= 0 && id < n_vocab) {
+            const float * logits = llama_get_logits_ith(ctx, idxs[i]);
+            if (logits != nullptr && logits[draft[i]] > -1e8f) {
+                const float ratio = std::exp(logits[draft[i]] - logits[id]);
+                if (ratio >= lenient_p) {
+                    id = draft[i];
+                }
+            }
+        }
         common_sampler_accept(gsmpl, ctx, id, true);
         if (positional_ban) {
             gsmpl->params.logit_bias = old_bias;
@@ -1018,6 +1042,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(dists.size() == draft.size());
 
+    const float lenient_p = common_spec_lenient_p();
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
@@ -1050,15 +1075,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
             gsmpl->params.logit_bias = old_bias;
         }
         float p_draft = 0.0f;
+        float p_max   = 0.0f;
         for (size_t j = 0; j < p->size; ++j) {
+            if (p->data[j].p > p_max) p_max = p->data[j].p;
             if (p->data[j].id == draft[i]) {
                 p_draft = p->data[j].p;
-                break;
             }
         }
 
         const float q_draft = q_prob(draft[i]);
-        if (q_draft > 0.0f && uniform(gsmpl->speculative_rng) * q_draft <= p_draft) {
+        bool accept_draft = (q_draft > 0.0f && uniform(gsmpl->speculative_rng) * q_draft <= p_draft);
+        if (!accept_draft && lenient_p > 0.0f && gsmpl->grammar == nullptr &&
+                p_draft > 0.0f && p_max > 0.0f && p_draft >= lenient_p * p_max) {
+            accept_draft = true;
+        }
+        if (accept_draft) {
             emit(draft[i]);
             continue;
         }
@@ -1533,7 +1564,13 @@ llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, str
     GGML_UNUSED(gsmpl);
 
     float * logits = llama_get_logits_ith(ctx, idx);
-    const int n_vocab = llama_n_vocab(llama_get_model(ctx));
+    const struct llama_model * model = llama_get_model(ctx);
+    const int n_vocab_full = llama_n_vocab(model);
+    const int n_logits     = llama_get_logits_n_vocab(ctx);
+    const int32_t * mtp_vmap = llama_model_mtp_vocab_map(model);
+    const int n_mtp_short    = llama_model_mtp_vocab_size(model);
+    const bool use_short     = (mtp_vmap != nullptr && n_mtp_short > 0 && n_logits > 0 && n_logits <= n_mtp_short);
+    const int n_vocab        = use_short ? n_logits : n_vocab_full;
 
     int best_id = 0;
     float max_val = logits[0];
@@ -1548,7 +1585,7 @@ llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, str
                 *out_prob = prob_scalar(n_vocab, logits, max_val);
             }
         }
-        return best_id;
+        return use_short ? (llama_token)mtp_vmap[best_id] : best_id;
     }
 #endif
     for (int i = 1; i < n_vocab; ++i) {
@@ -1562,5 +1599,5 @@ llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, str
         *out_prob = prob_scalar(n_vocab, logits, max_val);
     }
 
-    return best_id;
+    return use_short ? (llama_token)mtp_vmap[best_id] : best_id;
 }

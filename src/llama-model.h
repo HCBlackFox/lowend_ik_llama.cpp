@@ -678,6 +678,7 @@ struct llama_model {
     struct ggml_tensor * mhc_merge_gamma = nullptr;
 
     std::unique_ptr<ggml_tensor> output_mtp_ptr;
+    std::vector<int32_t>         output_mtp_vocab_map;
 
     // Device-local DFlash IO copies for cross-buffer sharing.
     std::unique_ptr<ggml_tensor> dflash_tok_embd_ptr;

@@ -642,6 +642,12 @@ void server_slot::reset() {
 }
 
 bool server_slot::need_embd() const {
+    // Qwen4Exp emits result_mtp_embd for all tokens unconditionally (n_outputs_embd = n_tokens_all)
+    // and skips hc_head + output.weight when n_outputs == 0; requesting logits on every prompt token
+    // would redundantly run the full LM head for all prompt tokens and allocate huge logits buffers.
+    if (!embedding && ctx != nullptr && llama_model_is_qwen4exp(llama_get_model(ctx))) {
+        return false;
+    }
     // stateless MTP assistants only need the last prompt hidden row
     return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec));
 }
@@ -5425,7 +5431,12 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             const int tok_idx = slot.i_batch - i;
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
-                const int out_idx = batch_out_index(slot.i_batch);
+                // When the target model emits all token hidden rows unconditionally (Qwen4Exp),
+                // ctx->embd is indexed by token position (tok_idx), not by sparse logits output index.
+                const int out_idx = (ctx != nullptr && llama_model_is_qwen4exp(llama_get_model(ctx)) &&
+                                     common_speculative_needs_all_target_hidden(slot.spec))
+                    ? tok_idx
+                    : batch_out_index(slot.i_batch);
                 (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
             }
 

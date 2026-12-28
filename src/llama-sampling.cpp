@@ -5,6 +5,7 @@
 #include "iqk/iqk_cpu_ops.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <cfloat>
@@ -701,9 +702,13 @@ llama_token llama_sample_token_greedy_logits_impl(struct llama_sampling * smpl, 
 
     const int64_t t_start_sample_us = ggml_time_us();
 
-    const float * max_iter = std::max_element(logits, logits + n_logits);
-
-    llama_token result = (llama_token) (max_iter - logits);
+    static const bool simd_argmax = []() {
+        const char * e = std::getenv("GGML_PP_SIMD_ARGMAX");
+        return (e != nullptr && std::atoi(e) != 0);
+    }();
+    llama_token result = simd_argmax
+        ? (llama_token) iqk_argmax(n_logits, logits)
+        : (llama_token) (std::max_element(logits, logits + n_logits) - logits);
     if (smpl) {
         smpl->t_sample_us += ggml_time_us() - t_start_sample_us;
         smpl->n_sample++;

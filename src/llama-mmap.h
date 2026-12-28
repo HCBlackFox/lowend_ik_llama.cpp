@@ -80,3 +80,13 @@ private:
 };
 
 size_t llama_path_max();
+
+#if defined(_WIN32)
+struct llama_win_mlock_range {
+    void * ptr;
+    size_t len;
+    int    prio; // 0 = dense (always hot), 1 = mtp experts, 2..4 = routed expert Zipf tiers
+};
+void llama_win_selective_mlock(const std::vector<llama_win_mlock_range> & ranges, const char * env_spec);
+void llama_win_prewarm_hot(const std::vector<llama_win_mlock_range> & ranges, const char * env_spec);
+#endif

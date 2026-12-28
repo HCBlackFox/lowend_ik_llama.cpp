@@ -21,6 +21,9 @@ target_compile_definitions(${TARGET} PRIVATE
     # disable Nagle's algorithm
     CPPHTTPLIB_TCP_NODELAY=1
 )
+if (MINGW)
+    target_compile_definitions(${TARGET} PRIVATE _WIN32_WINNT=0x0A00)
+endif()
 
 set(OPENSSL_NO_ASM ON CACHE BOOL "Disable OpenSSL ASM code when building BoringSSL or LibreSSL")
 

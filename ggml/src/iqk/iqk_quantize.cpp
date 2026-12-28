@@ -353,7 +353,9 @@ void iqk_quantize_any(int from_type, int to_type,
     GGML_ASSERT(ggml_type_size(type_x) == nb0);
     auto type_y = ggml_type(to_type);
     auto row_size_y = ggml_row_size(type_y, ne0);
-    auto n_interleaved = num_rows(type_y);
+    auto nx_inter = num_rows(type_x);
+    auto ny_inter = num_rows(type_y);
+    auto n_interleaved = std::max(nx_inter, ny_inter);
     GGML_ASSERT(ne1 % n_interleaved == 0);
     int64_t ne1i  = ne1/n_interleaved;
     int64_t nrows = ne1i*ne2*ne3;
@@ -370,10 +372,16 @@ void iqk_quantize_any(int from_type, int to_type,
         // TODO: special case common types such as f16, q8_0
         //       (although the performance gains may be too small to justify the added complexity)
         if (type_x != GGML_TYPE_F32) {
-            to_float((const void *)cx, (float *)work_buffer, ne0*n_interleaved);
-            from_float((const float *)work_buffer, (void *)cy, ne0*n_interleaved);
+            for (int r = 0; r < n_interleaved; r += nx_inter) {
+                to_float((const void *)(cx + r*nb1), (float *)work_buffer + r*ne0, ne0*nx_inter);
+            }
+            for (int r = 0; r < n_interleaved; r += ny_inter) {
+                from_float((const float *)work_buffer + r*ne0, (void *)(cy + r*row_size_y), ne0*ny_inter);
+            }
         } else {
-            from_float((const float *)cx, (void *)cy, ne0*n_interleaved);
+            for (int r = 0; r < n_interleaved; r += ny_inter) {
+                from_float((const float *)(cx + r*nb1), (void *)(cy + r*row_size_y), ne0*ny_inter);
+            }
         }
     }
 }
@@ -1118,7 +1126,9 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
         const float max_scalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        float d = max_scalar / 127.f;
+        const bool pp_q7 = std::is_same_v<Block, block_q8_2> && (iqk_get_pp_q7_active() != 0);
+        const float qmax_f = pp_q7 ? 63.f : 127.f;
+        float d = max_scalar / qmax_f;
         if constexpr (std::is_same_v<Block, block_q8_1>) {
             if (i < nb4) {
                 y4[i4].d[ir] = GGML_FP32_TO_FP16(d);
@@ -1154,6 +1164,14 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
         __m256i i1 = _mm256_cvtps_epi32( v1 );
         __m256i i2 = _mm256_cvtps_epi32( v2 );
         __m256i i3 = _mm256_cvtps_epi32( v3 );
+        if (pp_q7) {
+            const __m256i v63  = _mm256_set1_epi32(63);
+            const __m256i vm63 = _mm256_set1_epi32(-63);
+            i0 = _mm256_max_epi32(_mm256_min_epi32(i0, v63), vm63);
+            i1 = _mm256_max_epi32(_mm256_min_epi32(i1, v63), vm63);
+            i2 = _mm256_max_epi32(_mm256_min_epi32(i2, v63), vm63);
+            i3 = _mm256_max_epi32(_mm256_min_epi32(i3, v63), vm63);
+        }
 
         // Compute the sum of the quants and set y[i].s
         int isum = hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
@@ -4381,9 +4399,11 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
     //printf("Quantizing row with k = %ld, nb = %d, nbtail = %d\n", k, nb, nbtail);
     block_q8_K * y = (block_q8_K *)vy;
 #ifdef __AVX2__
+    const bool pp_q7 = (iqk_get_pp_q7_active() != 0);
+    const float qmax_f = pp_q7 ? 63.f : 127.f;
     const __m256 signBit = _mm256_set1_ps(-0.0f);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    auto quantize_block_32 = [&perm] (__m256 mul, const float * x, int8_t * q8, int16_t & sum1, int16_t & sum2) {
+    auto quantize_block_32 = [&perm, pp_q7] (__m256 mul, const float * x, int8_t * q8, int16_t & sum1, int16_t & sum2) {
         __m256 v0 = _mm256_mul_ps(mul, _mm256_loadu_ps(x +  0));
         __m256 v1 = _mm256_mul_ps(mul, _mm256_loadu_ps(x +  8));
         __m256 v2 = _mm256_mul_ps(mul, _mm256_loadu_ps(x + 16));
@@ -4396,6 +4416,14 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
         __m256i i1 = _mm256_cvtps_epi32(v1);
         __m256i i2 = _mm256_cvtps_epi32(v2);
         __m256i i3 = _mm256_cvtps_epi32(v3);
+        if (pp_q7) {
+            const __m256i v63  = _mm256_set1_epi32(63);
+            const __m256i vm63 = _mm256_set1_epi32(-63);
+            i0 = _mm256_max_epi32(_mm256_min_epi32(i0, v63), vm63);
+            i1 = _mm256_max_epi32(_mm256_min_epi32(i1, v63), vm63);
+            i2 = _mm256_max_epi32(_mm256_min_epi32(i2, v63), vm63);
+            i3 = _mm256_max_epi32(_mm256_min_epi32(i3, v63), vm63);
+        }
         sum1 = hsum_i32_8(_mm256_add_epi32(i0, i1));
         sum2 = hsum_i32_8(_mm256_add_epi32(i2, i3));
         i0 = _mm256_packs_epi32(i0, i1);
@@ -4413,9 +4441,9 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
             maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps(signBit, v));
         }
         const float maxScalar = hmax_f32_8(maxAbs);
-        const float d = maxScalar / 127.f;
+        const float d = maxScalar / qmax_f;
         y[i].d = d;
-        const float id = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+        const float id = (maxScalar != 0.0f) ? qmax_f / maxScalar : 0.0f;
         const __m256 mul = _mm256_set1_ps(id);
         int8_t * q8 = y[i].qs;
         int block_sum_i32 = 0;
@@ -4450,9 +4478,9 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
             maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps(signBit, v));
         }
         const float maxScalar = hmax_f32_8(maxAbs);
-        const float d = maxScalar / 127.f;
+        const float d = maxScalar / qmax_f;
         y[nb].d = d;
-        const float id = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+        const float id = (maxScalar != 0.0f) ? qmax_f / maxScalar : 0.0f;
         const __m256 mul = _mm256_set1_ps(id);
         int8_t * q8 = y[nb].qs;
         auto bsums = (int16_t *)(y[nb].qs + 32*nbtail);

@@ -1,3 +1,6 @@
+#ifdef _WIN32
+extern "C" void ggml_win_set_lp_class(int cls);
+#endif
 #include "llama-model-loader.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -478,6 +481,92 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
             gguf_free(ctx_gguf);
         }
 
+        // SSD-LLaMA Contiguous Expert-Pack: expand any blk.L.ffn_exps_pack.{weight,meta} pairs
+        // BEFORE the split.tensors.count check so 2-tensor packed layers restore the exact 3-tensor count.
+        {
+            std::vector<std::pair<size_t, size_t>> pack_pairs;
+            for (size_t wi = 0; wi < weights.size(); ++wi) {
+                const std::string name(weights[wi].tensor->name);
+                const std::string suffix = ".ffn_exps_pack.weight";
+                if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    const std::string prefix = name.substr(0, name.size() - suffix.size());
+                    const std::string meta_name = prefix + ".ffn_exps_pack.meta";
+                    for (size_t mi = 0; mi < weights.size(); ++mi) {
+                        if (meta_name == weights[mi].tensor->name) {
+                            pack_pairs.emplace_back(wi, mi);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!pack_pairs.empty()) {
+                struct ggml_init_params pctx_params = {
+                    ggml_tensor_overhead() * pack_pairs.size() * 4 + 4096,
+                    NULL,
+                    true,
+                };
+                ggml_context * pack_ctx = ggml_init(pctx_params);
+                if (!pack_ctx) {
+                    throw std::runtime_error("failed to allocate ggml_context for expert_pack metadata");
+                }
+                contexts.push_back(pack_ctx);
+
+                std::set<const ggml_tensor *> consumed_pack;
+                std::vector<llama_tensor_weight> synth;
+                synth.reserve(pack_pairs.size() * 3);
+
+                for (const auto & pr : pack_pairs) {
+                    const auto & pw = weights[pr.first];
+                    const auto & mw = weights[pr.second];
+                    int32_t meta_i32[12] = {};
+                    auto & mfile = files.at(mw.idx);
+                    mfile->seek(mw.offs, SEEK_SET);
+                    mfile->read_raw(meta_i32, sizeof(meta_i32));
+                    if (meta_i32[0] != 0x4B505845) { // "EXPK"
+                        throw std::runtime_error(format("invalid expert_pack magic in '%s'", mw.tensor->name));
+                    }
+                    const enum ggml_type up_type   = (enum ggml_type) meta_i32[1];
+                    const enum ggml_type gate_type = (enum ggml_type) meta_i32[2];
+                    const enum ggml_type down_type = (enum ggml_type) meta_i32[3];
+                    const int64_t up_ne0   = meta_i32[4];
+                    const int64_t up_ne1   = meta_i32[5];
+                    const int64_t down_ne0 = meta_i32[6];
+                    const int64_t down_ne1 = meta_i32[7];
+                    const size_t  off_up   = (size_t) (uint32_t) meta_i32[8];
+                    const size_t  off_gate = (size_t) (uint32_t) meta_i32[9];
+                    const size_t  off_down = (size_t) (uint32_t) meta_i32[10];
+                    const size_t  stride   = (size_t) (uint32_t) meta_i32[11];
+                    const int64_t n_exp    = pw.tensor->ne[1];
+
+                    const std::string pname(pw.tensor->name);
+                    const std::string prefix = pname.substr(0, pname.size() - std::strlen(".ffn_exps_pack.weight"));
+
+                    auto make_view_w = [&](const std::string & tname, enum ggml_type tt, int64_t ne0, int64_t ne1, size_t sub_off) {
+                        ggml_tensor * t = ggml_new_tensor_3d(pack_ctx, tt, ne0, ne1, n_exp);
+                        t->nb[2] = stride;
+                        t->nb[3] = stride * (size_t) n_exp;
+                        ggml_set_name(t, tname.c_str());
+                        synth.emplace_back(pw.idx, pw.offs + sub_off, t, stride);
+                    };
+
+                    make_view_w(prefix + ".ffn_up_exps.weight",   up_type,   up_ne0,   up_ne1,   off_up);
+                    make_view_w(prefix + ".ffn_gate_exps.weight", gate_type, up_ne0,   up_ne1,   off_gate);
+                    make_view_w(prefix + ".ffn_down_exps.weight", down_type, down_ne0, down_ne1, off_down);
+
+                    consumed_pack.insert(pw.tensor);
+                    consumed_pack.insert(mw.tensor);
+                }
+
+                weights.erase(std::remove_if(weights.begin(), weights.end(),
+                    [&](const llama_tensor_weight & w) { return consumed_pack.count(w.tensor) != 0; }),
+                    weights.end());
+                weights.insert(weights.end(), synth.begin(), synth.end());
+
+                LLAMA_LOG_INFO("%s: SSD-LLaMA Expert-Pack active for %zu layers (contiguous 4 KiB-aligned [up|gate|down] triplets)\n",
+                        __func__, pack_pairs.size());
+            }
+        }
+
         get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), n_tensors);
 
         // sanity check
@@ -551,6 +640,69 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
                     fp8_precision == LLAMA_FP8_PRECISION_AUTO ? "auto" : fp8_w8a8 ? "w8a8" : "w8a16", fp8_w8a8 ? "W8A8" : "W8A16", n_fp8, n_static,
                     fp8_precision != LLAMA_FP8_PRECISION_AUTO ? "" : declared ? " (the file declares 8-bit activations)" :
                     by_scale ? " (each FP8 tensor of the file has an input scale)" : " (the file declares no 8-bit activations)");
+        }
+    }
+
+    // Also handle single-shard (n_split == 1) SSD-LLaMA Expert-Pack files cleanly
+    {
+        std::vector<std::pair<size_t, size_t>> pack_pairs;
+        for (size_t wi = 0; wi < weights.size(); ++wi) {
+            const std::string name(weights[wi].tensor->name);
+            const std::string suffix = ".ffn_exps_pack.weight";
+            if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                const std::string prefix = name.substr(0, name.size() - suffix.size());
+                const std::string meta_name = prefix + ".ffn_exps_pack.meta";
+                for (size_t mi = 0; mi < weights.size(); ++mi) {
+                    if (meta_name == weights[mi].tensor->name) {
+                        pack_pairs.emplace_back(wi, mi);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!pack_pairs.empty()) {
+            struct ggml_init_params pctx_params = {
+                ggml_tensor_overhead() * pack_pairs.size() * 4 + 4096,
+                NULL,
+                true,
+            };
+            ggml_context * pack_ctx = ggml_init(pctx_params);
+            if (!pack_ctx) throw std::runtime_error("failed to allocate ggml_context for expert_pack metadata");
+            contexts.push_back(pack_ctx);
+            std::set<const ggml_tensor *> consumed_pack;
+            std::vector<llama_tensor_weight> synth;
+            synth.reserve(pack_pairs.size() * 3);
+            for (const auto & pr : pack_pairs) {
+                const auto & pw = weights[pr.first];
+                const auto & mw = weights[pr.second];
+                int32_t meta_i32[12] = {};
+                auto & mfile = files.at(mw.idx);
+                mfile->seek(mw.offs, SEEK_SET);
+                mfile->read_raw(meta_i32, sizeof(meta_i32));
+                if (meta_i32[0] != 0x4B505845) throw std::runtime_error(format("invalid expert_pack magic in '%s'", mw.tensor->name));
+                const size_t stride = (size_t) (uint32_t) meta_i32[11];
+                const int64_t n_exp = pw.tensor->ne[1];
+                const std::string pname(pw.tensor->name);
+                const std::string prefix = pname.substr(0, pname.size() - std::strlen(".ffn_exps_pack.weight"));
+                auto make_view_w = [&](const std::string & tname, enum ggml_type tt, int64_t ne0, int64_t ne1, size_t sub_off) {
+                    ggml_tensor * t = ggml_new_tensor_3d(pack_ctx, tt, ne0, ne1, n_exp);
+                    t->nb[2] = stride;
+                    t->nb[3] = stride * (size_t) n_exp;
+                    ggml_set_name(t, tname.c_str());
+                    synth.emplace_back(pw.idx, pw.offs + sub_off, t, stride);
+                };
+                make_view_w(prefix + ".ffn_up_exps.weight",   (enum ggml_type) meta_i32[1], meta_i32[4], meta_i32[5], (size_t)(uint32_t)meta_i32[8]);
+                make_view_w(prefix + ".ffn_gate_exps.weight", (enum ggml_type) meta_i32[2], meta_i32[4], meta_i32[5], (size_t)(uint32_t)meta_i32[9]);
+                make_view_w(prefix + ".ffn_down_exps.weight", (enum ggml_type) meta_i32[3], meta_i32[6], meta_i32[7], (size_t)(uint32_t)meta_i32[10]);
+                consumed_pack.insert(pw.tensor);
+                consumed_pack.insert(mw.tensor);
+            }
+            weights.erase(std::remove_if(weights.begin(), weights.end(),
+                [&](const llama_tensor_weight & w) { return consumed_pack.count(w.tensor) != 0; }),
+                weights.end());
+            weights.insert(weights.end(), synth.begin(), synth.end());
+            LLAMA_LOG_INFO("%s: SSD-LLaMA Expert-Pack active for %zu layers (contiguous 4 KiB-aligned [up|gate|down] triplets)\n",
+                    __func__, pack_pairs.size());
         }
     }
 
@@ -750,6 +902,13 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
     }
     if (repack_tensors) {
         use_mmap = false;
+    }
+
+    const char * rtr_dense_env = std::getenv("GGML_RTR_DENSE_ONLY");
+    const bool rtr_dense_only = (rtr_dense_env != nullptr && std::atoi(rtr_dense_env) != 0);
+    if (rtr_dense_only && merge_up_gate_exps) {
+        LLAMA_LOG_WARN("%s: GGML_RTR_DENSE_ONLY=1 disables -muge so routed experts stay file-backed mmap\n", __func__);
+        merge_up_gate_exps = false;
     }
 
     this->ncmoe = ncmoe;
@@ -1183,6 +1342,10 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const char * name) 
 
 struct ggml_tensor * llama_model_loader::create_tensor_for(struct ggml_context * ctx, const struct ggml_tensor * cur, bool duplicated) {
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
+    if (cur->ne[2] > 1 && cur->nb[2] > (size_t) cur->ne[1] * cur->nb[1]) {
+        tensor->nb[2] = cur->nb[2];
+        tensor->nb[3] = cur->nb[3];
+    }
     ggml_set_name(tensor, ggml_get_name(cur));
 
     if (duplicated) {
@@ -1933,30 +2096,64 @@ bool llama_model_loader::load_all_data(
             }
 #endif
             // Owned buffers streamed from the file: repackables under -rtr, and other weights per
-            // defer_copy_dense outside huge-page files; deferred tables, locked mappings and weights with views stay aliased.
+            // defer_copy_dense outside huge-page files; deferred tables and locked mappings stay aliased.
+            static const bool rtr_dense_only = []() {
+                const char * e = std::getenv("GGML_RTR_DENSE_ONLY");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            const char * lp_tname = ggml_get_name(cur);
+            int lp_cls = 0;
+            if (std::strcmp(lp_tname, "token_embd.weight") == 0) lp_cls = 2;
+            else if (std::strstr(lp_tname, "_exps") != nullptr && std::strncmp(lp_tname, "blk.40.", 7) != 0) lp_cls = 1;
+            const bool needs_repack_now = repack_tensors && (
+                ((ggml_type) iqk_repacked_type(cur) != cur->type) ||
+                (cur->type == GGML_TYPE_Q8_0 && std::strstr(lp_tname, "_down_inject.weight") != nullptr)
+            );
+            const bool want_owned_copy = weight->is_expert_packed ? false : (rtr_dense_only
+                ? (lp_cls == 0 && needs_repack_now)
+                : ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type)));
             if (defer_ple && !ple_tensor_index.empty() && lmlocks == nullptr &&
                     cur->buffer == nullptr && cur->view_src == nullptr && n_size > 0 &&
                     !ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
-                    ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
-                bool has_views = false;
-                for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
-                    if (v->view_src == cur) {
-                        has_views = true;
-                        break;
-                    }
-                }
-                if (!has_views) {
-                    ggml_backend_buffer_ptr owned(ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), n_size));
+                    want_owned_copy) {
+                {
+                    static const bool hc_pad_r8 = []() {
+                        const char * e = std::getenv("GGML_HC_PAD_R8");
+                        return (e != nullptr) ? (std::atoi(e) != 0) : true;
+                    }();
+                    const bool do_hc_pad = hc_pad_r8 && cur->type == GGML_TYPE_Q8_0 &&
+                        cur->ne[1] == 260 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+                        std::strstr(lp_tname, "_down_inject.weight") != nullptr;
+                    const size_t pad_bytes = do_hc_pad ? (4 * cur->nb[1]) : 0;
+                    const size_t alloc_size = n_size + pad_bytes;
+#ifdef _WIN32
+                    ggml_win_set_lp_class(lp_cls);
+#endif
+                    ggml_backend_buffer_ptr owned(ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), alloc_size));
+#ifdef _WIN32
+                    ggml_win_set_lp_class(0);
+#endif
                     if (!owned) {
                         throw std::runtime_error(format("unable to allocate repack buffer for tensor '%s'", ggml_get_name(cur)));
                     }
                     uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(owned.get());
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(base, n_size);
+                    if (pad_bytes > 0) {
+                        std::memset(base + n_size, 0, pad_bytes);
+                        cur->ne[1] = 264;
+                        cur->nb[2] = cur->nb[1] * cur->ne[1];
+                        cur->nb[3] = cur->nb[2] * cur->ne[2];
+                    }
                     if (check_tensors && !ggml_validate_row_data(cur->type, base, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                     ggml_backend_tensor_alloc(owned.get(), cur, base);
+                    for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
+                        if (v->view_src == cur && v->buffer == nullptr) {
+                            ggml_backend_view_init(v);
+                        }
+                    }
                     ggml_backend_buffer_set_usage(owned.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                     model->bufs.push_back(owned.get());
                     owned.release();
@@ -1981,7 +2178,7 @@ bool llama_model_loader::load_all_data(
             }
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
-            if (check_tensors) {
+            if (check_tensors && !weight->is_expert_packed) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
                             return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
                             }));
@@ -1993,7 +2190,17 @@ bool llama_model_loader::load_all_data(
                 struct ggml_tensor * base = cur->view_src;
                 if (base->buffer == nullptr) {
                     const size_t base_size = ggml_nbytes(base);
+                    #ifdef _WIN32
+                    const char * lp_tname = (std::strstr(ggml_get_name(cur), "_exps") != nullptr) ? ggml_get_name(cur) : ggml_get_name(base);
+                    int lp_cls = 0;
+                    if (std::strcmp(lp_tname, "token_embd.weight") == 0) lp_cls = 2;
+                    else if (std::strstr(lp_tname, "_exps") != nullptr && std::strncmp(lp_tname, "blk.40.", 7) != 0) lp_cls = 1;
+                    ggml_win_set_lp_class(lp_cls);
+                    #endif
                     ggml_backend_buffer_t bbuf = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), base_size);
+                    #ifdef _WIN32
+                    ggml_win_set_lp_class(0);
+                    #endif
                     if (bbuf == nullptr) {
                         throw std::runtime_error(format("unable to allocate merged base for tensor '%s'", ggml_get_name(cur)));
                     }
@@ -2038,9 +2245,17 @@ bool llama_model_loader::load_all_data(
 
         // host. Parallel.
         if (ggml_backend_buffer_is_host(cur->buffer)) {
-            file->seek(weight->offs, SEEK_SET);
-            file->read_raw(cur->data, n_size);
-            if (check_tensors) {
+            if (weight->is_expert_packed) {
+                const size_t exp_sz = (size_t) cur->ne[1] * cur->nb[1];
+                for (int64_t e = 0; e < cur->ne[2]; ++e) {
+                    file->seek(weight->offs + (size_t) e * weight->pack_stride, SEEK_SET);
+                    file->read_raw((char *) cur->data + (size_t) e * cur->nb[2], exp_sz);
+                }
+            } else {
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(cur->data, n_size);
+            }
+            if (check_tensors && !weight->is_expert_packed) {
                 std::lock_guard<std::mutex> lock(load_mutex);
                 validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                             return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));

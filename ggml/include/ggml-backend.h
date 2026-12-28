@@ -241,6 +241,10 @@ extern "C" {
     GGML_API void                 ggml_backend_prefetch_register_mapping(const void * addr, size_t size);
     GGML_API void                 ggml_backend_prefetch_unregister_mapping(const void * addr);
 
+    // unbuffered async Direct-I/O cold-expert streaming mapping registry (GGML_PP_MOE_DIO=1)
+    GGML_API void                 ggml_backend_dio_register_mapping(const void * addr, size_t size, const char * path);
+    GGML_API void                 ggml_backend_dio_unregister_mapping(const void * addr);
+
     //
     // Utils
     //

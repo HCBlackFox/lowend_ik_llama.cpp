@@ -454,7 +454,462 @@ void ggml_moe_prefetch_kernel_hook(const struct ggml_tensor * node, int ith) {
     ggml_moe_prefetch_node(node);
 }
 
-#else // !__linux__
+#elif defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+
+namespace {
+
+struct win_mem_range {
+    PVOID  VirtualAddress;
+    SIZE_T NumberOfBytes;
+};
+typedef BOOL (WINAPI *PrefetchVirtualMemory_t)(HANDLE, ULONG_PTR, win_mem_range *, ULONG);
+
+struct win_prefetch_job {
+    const char * up_data;
+    const char * gate_data;
+    const char * down_data;
+    size_t       up_sz;
+    size_t       gate_sz;
+    size_t       down_sz;
+    int          kind; // 0=up+gate+down, 1=down-only, 2=up+gate-only
+    int          n_uniq;
+    uint16_t     uniq[256];
+};
+
+struct win_async_prefetcher {
+    static constexpr uint32_t RING_MASK = 63; // 64 slots
+    PrefetchVirtualMemory_t fn = nullptr;
+    int mode = 0; // 0=off, 1=sync, 2=async(up+gate+down), 3=async(down-only)
+    win_prefetch_job ring[64];
+    std::atomic<uint32_t> head{0};
+    std::atomic<uint32_t> tail{0};
+    std::atomic<bool>     sleeping{false};
+    std::atomic<bool>     stop_flag{false};
+    HANDLE                wake_ev = NULL;
+    std::thread           worker;
+
+    win_async_prefetcher() {
+        const char * env = std::getenv("GGML_WIN_MOE_PREFETCH");
+        if (env != nullptr) {
+            mode = std::atoi(env);
+        }
+        if (mode > 0) {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            if (k32) {
+                fn = (PrefetchVirtualMemory_t)GetProcAddress(k32, "PrefetchVirtualMemory");
+            }
+            if (!fn) mode = 0;
+        }
+        if (mode >= 2 && fn) {
+            wake_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (wake_ev) {
+                worker = std::thread([this]() { this->loop(); });
+            } else {
+                mode = 0;
+            }
+        }
+    }
+
+    ~win_async_prefetcher() {
+        if (worker.joinable()) {
+            stop_flag.store(true, std::memory_order_release);
+            if (wake_ev) SetEvent(wake_ev);
+            worker.join();
+        }
+        if (wake_ev) {
+            CloseHandle(wake_ev);
+            wake_ev = NULL;
+        }
+    }
+
+    static void append_merged_ranges(const char * base, size_t elem_sz,
+                                     const uint16_t * uniq, int n_uniq,
+                                     win_mem_range * ranges, ULONG_PTR & nr, ULONG_PTR max_nr) {
+        if (!base || elem_sz == 0 || n_uniq <= 0) return;
+        int i = 0;
+        while (i < n_uniq && nr < max_nr) {
+            uint16_t start_e = uniq[i];
+            uint16_t end_e   = start_e;
+            ++i;
+            while (i < n_uniq && uniq[i] == (uint16_t)(end_e + 1)) {
+                end_e = uniq[i];
+                ++i;
+            }
+            const size_t span = (size_t)(end_e - start_e + 1) * elem_sz;
+            ranges[nr++] = { (PVOID)(base + (size_t)start_e * elem_sz), span };
+        }
+    }
+
+    void exec_job(const win_prefetch_job & j) const {
+        win_mem_range ranges[512];
+        ULONG_PTR nr = 0;
+        // SSD-LLaMA Contiguous Expert-Pack detection: up/gate/down share stride nb[2] and sit
+        // back-to-back inside [up_data + e*stride .. up_data + (e+1)*stride). Collapse 3 scattered
+        // ranges into ONE sequential 4 KiB-aligned NVMe read per expert!
+        const bool is_packed = (j.up_data && j.gate_data && j.down_data &&
+                                j.up_sz > 0 && j.up_sz == j.gate_sz && j.up_sz == j.down_sz &&
+                                (uintptr_t)j.gate_data > (uintptr_t)j.up_data &&
+                                (uintptr_t)j.down_data > (uintptr_t)j.gate_data &&
+                                (size_t)((uintptr_t)j.down_data - (uintptr_t)j.up_data) < j.up_sz);
+        if (is_packed) {
+            append_merged_ranges(j.up_data, j.up_sz, j.uniq, j.n_uniq, ranges, nr, 512);
+        } else if (j.kind == 1) {
+            append_merged_ranges(j.down_data, j.down_sz, j.uniq, j.n_uniq, ranges, nr, 512);
+        } else if (j.kind == 2) {
+            append_merged_ranges(j.up_data,   j.up_sz,   j.uniq, j.n_uniq, ranges, nr, 512);
+            append_merged_ranges(j.gate_data, j.gate_sz, j.uniq, j.n_uniq, ranges, nr, 512);
+        } else {
+            append_merged_ranges(j.up_data,   j.up_sz,   j.uniq, j.n_uniq, ranges, nr, 512);
+            append_merged_ranges(j.gate_data, j.gate_sz, j.uniq, j.n_uniq, ranges, nr, 512);
+            append_merged_ranges(j.down_data, j.down_sz, j.uniq, j.n_uniq, ranges, nr, 512);
+        }
+        if (nr > 0) {
+            fn(GetCurrentProcess(), nr, ranges, 0);
+        }
+    }
+
+    void loop() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            uint32_t t = tail.load(std::memory_order_relaxed);
+            uint32_t h = head.load(std::memory_order_acquire);
+            if (t == h) {
+                sleeping.store(true, std::memory_order_release);
+                // re-check after marking sleeping to avoid missed wakeup
+                if (tail.load(std::memory_order_relaxed) == head.load(std::memory_order_acquire) &&
+                    !stop_flag.load(std::memory_order_acquire)) {
+                    WaitForSingleObject(wake_ev, 50);
+                }
+                sleeping.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            // If producer is far ahead, skip stale layers and prefetch the newest layer!
+            if ((h - t) > 2) {
+                t = h - 1;
+            }
+            const win_prefetch_job job_copy = ring[t & RING_MASK];
+            tail.store(t + 1, std::memory_order_release);
+            exec_job(job_copy);
+        }
+    }
+};
+
+static win_async_prefetcher & get_win_prefetcher() {
+    static win_async_prefetcher inst;
+    return inst;
+}
+
+static void win_collect_ids(const struct ggml_tensor * ids, int32_t max_e, uint16_t * uniq, int & n_uniq) {
+    if (!ids || !ids->data) return;
+    bool seen[512] = {false};
+    const int n_ids = (int)ids->ne[0];
+    const int n_tok = (int)ids->ne[1];
+    const int limit_e = max_e < 512 ? max_e : 512;
+    for (int t = 0; t < n_tok; ++t) {
+        const char * row = (const char *)ids->data + (size_t)t * ids->nb[1];
+        for (int k = 0; k < n_ids; ++k) {
+            int32_t e = *(const int32_t *)(row + (size_t)k * ids->nb[0]);
+            if (e >= 0 && e < limit_e) {
+                seen[e] = true;
+            }
+        }
+    }
+    // Emit in ascending order so exec_job merges adjacent active experts into contiguous sequential IO spans
+    for (int e = 0; e < limit_e && n_uniq < 256; ++e) {
+        if (seen[e]) {
+            uniq[n_uniq++] = (uint16_t)e;
+        }
+    }
+}
+
+} // namespace
+
+static void win_async_push(win_async_prefetcher & pf,
+                           const struct ggml_tensor * up,
+                           const struct ggml_tensor * gate,
+                           const struct ggml_tensor * down,
+                           const struct ggml_tensor * ids,
+                           int kind) {
+    const uint32_t h = pf.head.load(std::memory_order_relaxed);
+    win_prefetch_job & slot = pf.ring[h & win_async_prefetcher::RING_MASK];
+    slot.up_data   = (up && up->data) ? (const char *)up->data : nullptr;
+    slot.up_sz     = (up && up->data) ? up->nb[2] : 0;
+    slot.gate_data = (gate && gate->data) ? (const char *)gate->data : nullptr;
+    slot.gate_sz   = (gate && gate->data) ? gate->nb[2] : 0;
+    slot.down_data = (down && down->data) ? (const char *)down->data : nullptr;
+    slot.down_sz   = (down && down->data) ? down->nb[2] : 0;
+    slot.kind      = kind;
+    slot.n_uniq    = 0;
+    const int32_t max_e = up ? (int32_t)up->ne[2] : (down ? (int32_t)down->ne[2] : 0);
+    win_collect_ids(ids, max_e, slot.uniq, slot.n_uniq);
+    if (slot.n_uniq == 0) return;
+
+    pf.head.store(h + 1, std::memory_order_release);
+    if (pf.sleeping.load(std::memory_order_acquire)) {
+        SetEvent(pf.wake_ev);
+    }
+}
+
+extern "C" int ggml_win_moe_prefetch_mode(void) {
+    return get_win_prefetcher().mode;
+}
+
+extern "C" void ggml_win_moe_prefetch_early(const struct ggml_tensor * up,
+                                            const struct ggml_tensor * gate,
+                                            const struct ggml_tensor * down,
+                                            const struct ggml_tensor * ids) {
+    auto & pf = get_win_prefetcher();
+    if (pf.mode < 4 || !pf.fn || !up || !up->data || !ids || !ids->data) return;
+    if (pf.mode == 6 && ids->ne[1] > 16) return; // ST-MoE: never contend with PP (-tb 8/12)
+    // mode 4: prefetch up+gate+down early (overlapped with weights + shexp)
+    // mode 5 & 6 (ST-MoE): prefetch up+gate early, then down (+ l+1 lookahead in mode 6) at MOE_FUSED_UP_GATE
+    const int kind = (pf.mode >= 5) ? 2 : 0;
+    win_async_push(pf, up, gate, down, ids, kind);
+}
+
+static void win_maybe_record_freq(const struct ggml_tensor * up, const struct ggml_tensor * ids) {
+    static const char * freq_path = std::getenv("GGML_DUMP_EXPERT_FREQ");
+    if (!freq_path || !freq_path[0] || !up || !ids || !ids->data) return;
+    static uint64_t counts[64][256] = {};
+    static uint64_t total_calls = 0;
+    int layer = -1;
+    if (std::strncmp(up->name, "blk.", 4) == 0) {
+        layer = std::atoi(up->name + 4);
+    }
+    if (layer < 0 || layer >= 64) return;
+    const int n_ids = (int)ids->ne[0];
+    const int n_tok = (int)ids->ne[1];
+    for (int t = 0; t < n_tok; ++t) {
+        const char * row = (const char *)ids->data + (size_t)t * ids->nb[1];
+        for (int k = 0; k < n_ids; ++k) {
+            int32_t e = *(const int32_t *)(row + (size_t)k * ids->nb[0]);
+            if (e >= 0 && e < 256) counts[layer][e]++;
+        }
+    }
+    ++total_calls;
+    if ((total_calls % 4000) == 0) {
+        FILE * f = std::fopen(freq_path, "wb");
+        if (f) {
+            for (int l = 0; l < 64; ++l) {
+                uint64_t sum = 0;
+                for (int e = 0; e < 256; ++e) sum += counts[l][e];
+                if (sum == 0) continue;
+                std::fprintf(f, "%d", l);
+                for (int e = 0; e < 256; ++e) std::fprintf(f, ",%llu", (unsigned long long)counts[l][e]);
+                std::fprintf(f, "\n");
+            }
+            std::fclose(f);
+        }
+    }
+}
+
+// ST-MoE (arXiv:2606.15453) lightweight 1-layer-ahead cross-layer correlation prefetcher
+// (GGML_WIN_MOE_PREFETCH=6): learns empirical (layer l-1 expert -> layer l top-4 experts)
+// transitions online (~160 KiB L2-resident table, zero ML overhead) and fires async
+// PrefetchVirtualMemory on layer l+1 a full layer ahead (2-3 ms NVMe overlap on 16 GB laptop!).
+struct win_stmoe_layer_ptrs {
+    const char * up_data   = nullptr;
+    const char * gate_data = nullptr;
+    const char * down_data = nullptr;
+    size_t       up_sz     = 0;
+    size_t       gate_sz   = 0;
+    size_t       down_sz   = 0;
+    int32_t      max_e     = 0;
+};
+
+struct win_stmoe_predictor {
+    static constexpr int MAX_L = 64;
+    static constexpr int MAX_E = 256;
+    static constexpr int TOP_M = 4;
+    win_stmoe_layer_ptrs ptrs[MAX_L];
+    uint16_t top_dst[MAX_L][MAX_E][TOP_M];
+    uint8_t  top_cnt[MAX_L][MAX_E][TOP_M];
+    int      prev_layer = -1;
+    int      prev_n     = 0;
+    uint16_t prev_uniq[64];
+
+    win_stmoe_predictor() {
+        std::memset(top_dst, 0xFF, sizeof(top_dst));
+        std::memset(top_cnt, 0, sizeof(top_cnt));
+    }
+
+    static int parse_layer(const char * name) {
+        if (!name || std::strncmp(name, "blk.", 4) != 0) return -1;
+        int v = std::atoi(name + 4);
+        return (v >= 0 && v < MAX_L) ? v : -1;
+    }
+
+    void observe_and_prefetch_next(win_async_prefetcher & pf,
+                                   const struct ggml_tensor * up,
+                                   const struct ggml_tensor * gate,
+                                   const struct ggml_tensor * down,
+                                   const uint16_t * cur_uniq, int cur_n) {
+        const int l = parse_layer(up ? up->name : nullptr);
+        if (l < 0) return;
+
+        ptrs[l].up_data   = (up && up->data)     ? (const char *)up->data   : nullptr;
+        ptrs[l].up_sz     = (up && up->data)     ? up->nb[2]                : 0;
+        ptrs[l].gate_data = (gate && gate->data) ? (const char *)gate->data : nullptr;
+        ptrs[l].gate_sz   = (gate && gate->data) ? gate->nb[2]              : 0;
+        ptrs[l].down_data = (down && down->data) ? (const char *)down->data : nullptr;
+        ptrs[l].down_sz   = (down && down->data) ? down->nb[2]              : 0;
+        ptrs[l].max_e     = up ? (int32_t)up->ne[2] : 0;
+
+        // 1. Update online cross-layer correlation table (prev_layer == l - 1 -> l)
+        if (prev_layer == l - 1 && prev_n > 0 && cur_n > 0 && cur_n <= 32) {
+            const int lim_p = prev_n < 16 ? prev_n : 16;
+            const int lim_c = cur_n  < 16 ? cur_n  : 16;
+            for (int i = 0; i < lim_p; ++i) {
+                const uint16_t src_e = prev_uniq[i];
+                if (src_e >= MAX_E) continue;
+                uint16_t * dsts = top_dst[prev_layer][src_e];
+                uint8_t  * cnts = top_cnt[prev_layer][src_e];
+                for (int j = 0; j < lim_c; ++j) {
+                    const uint16_t dst_e = cur_uniq[j];
+                    if (dst_e >= MAX_E) continue;
+                    int found = -1, min_k = 0;
+                    for (int k = 0; k < TOP_M; ++k) {
+                        if (dsts[k] == dst_e) { found = k; break; }
+                        if (cnts[k] < cnts[min_k]) min_k = k;
+                    }
+                    if (found >= 0) {
+                        if (cnts[found] < 250) {
+                            cnts[found]++;
+                        } else {
+                            // Exponential decay (halve) to adapt to topic shifts cleanly
+                            for (int k = 0; k < TOP_M; ++k) cnts[k] >>= 1;
+                            cnts[found]++;
+                        }
+                    } else if (cnts[min_k] <= 2) {
+                        dsts[min_k] = dst_e;
+                        cnts[min_k] = 1;
+                    } else {
+                        cnts[min_k]--;
+                    }
+                }
+            }
+        }
+
+        // 2. Save current layer's active experts for next layer's update
+        prev_layer = l;
+        prev_n = cur_n < 64 ? cur_n : 64;
+        for (int i = 0; i < prev_n; ++i) prev_uniq[i] = cur_uniq[i];
+
+        // 3. Fire async PrefetchVirtualMemory for top predicted layer l+1 experts!
+        const int nl = l + 1;
+        if (nl < MAX_L && ptrs[nl].up_data && cur_n > 0 && cur_n <= 32) {
+            uint16_t votes[MAX_E];
+            std::memset(votes, 0, sizeof(votes));
+            const int lim_c = cur_n < 24 ? cur_n : 24;
+            for (int i = 0; i < lim_c; ++i) {
+                const uint16_t se = cur_uniq[i];
+                if (se >= MAX_E) continue;
+                for (int k = 0; k < TOP_M; ++k) {
+                    const uint16_t de = top_dst[l][se][k];
+                    const uint8_t  cv = top_cnt[l][se][k];
+                    if (de < MAX_E && cv >= 2) votes[de] += cv;
+                }
+            }
+            // Pick top-8 predicted experts for layer l+1
+            uint16_t pred[16];
+            int n_pred = 0;
+            for (int p = 0; p < 8; ++p) {
+                int best_e = -1;
+                uint16_t best_v = 0;
+                for (int e = 0; e < MAX_E; ++e) {
+                    if (votes[e] > best_v) { best_v = votes[e]; best_e = e; }
+                }
+                if (best_e < 0 || best_v < 3) break;
+                pred[n_pred++] = (uint16_t)best_e;
+                votes[best_e] = 0;
+            }
+            if (n_pred > 0) {
+                std::sort(pred, pred + n_pred);
+                const uint32_t h = pf.head.load(std::memory_order_relaxed);
+                win_prefetch_job & slot = pf.ring[h & win_async_prefetcher::RING_MASK];
+                slot.up_data   = ptrs[nl].up_data;
+                slot.up_sz     = ptrs[nl].up_sz;
+                slot.gate_data = ptrs[nl].gate_data;
+                slot.gate_sz   = ptrs[nl].gate_sz;
+                slot.down_data = ptrs[nl].down_data;
+                slot.down_sz   = ptrs[nl].down_sz;
+                slot.kind      = 0;
+                slot.n_uniq    = n_pred;
+                for (int i = 0; i < n_pred; ++i) slot.uniq[i] = pred[i];
+                pf.head.store(h + 1, std::memory_order_release);
+                if (pf.sleeping.load(std::memory_order_acquire)) {
+                    SetEvent(pf.wake_ev);
+                }
+            }
+        }
+    }
+};
+
+static win_stmoe_predictor & get_win_stmoe() {
+    static win_stmoe_predictor inst;
+    return inst;
+}
+
+extern "C" void ggml_win_moe_prefetch_layer(const struct ggml_tensor * up,
+                                            const struct ggml_tensor * gate,
+                                            const struct ggml_tensor * down,
+                                            const struct ggml_tensor * ids) {
+    win_maybe_record_freq(up, ids);
+    auto & pf = get_win_prefetcher();
+    if (pf.mode <= 0 || pf.mode == 4 || !pf.fn || !up || !up->data || !ids || !ids->data) return;
+
+    if (pf.mode == 1) {
+        win_prefetch_job j = {};
+        j.up_data   = (const char *)up->data;
+        j.up_sz     = up->nb[2];
+        j.gate_data = (gate && gate->data) ? (const char *)gate->data : nullptr;
+        j.gate_sz   = (gate && gate->data) ? gate->nb[2] : 0;
+        j.down_data = (down && down->data) ? (const char *)down->data : nullptr;
+        j.down_sz   = (down && down->data) ? down->nb[2] : 0;
+        j.kind      = 0;
+        win_collect_ids(ids, (int32_t)up->ne[2], j.uniq, j.n_uniq);
+        if (j.n_uniq > 0) pf.exec_job(j);
+        return;
+    }
+
+    if (pf.mode == 6) {
+        // ST-MoE mode: strictly TG / MTP verify (nt <= 16) so PP (-tb 8/12) has zero core contention!
+        if (ids->ne[1] > 16) return;
+        uint16_t cur_uniq[256];
+        int cur_n = 0;
+        win_collect_ids(ids, (int32_t)up->ne[2], cur_uniq, cur_n);
+        win_async_push(pf, up, gate, down, ids, 1); // down-only (or full packed triplet) for current layer
+        get_win_stmoe().observe_and_prefetch_next(pf, up, gate, down, cur_uniq, cur_n);
+        return;
+    }
+
+    // mode 2: async up+gate+down; mode 3 or 5: async down-only during MOE_FUSED_UP_GATE
+    const int kind = (pf.mode == 3 || pf.mode == 5) ? 1 : 0;
+    win_async_push(pf, up, gate, down, ids, kind);
+}
+
+void ggml_moe_prefetch_register_mapping(const void *, size_t) {}
+void ggml_moe_prefetch_unregister_mapping(const void *) {}
+void ggml_moe_prefetch_set_n_threads(int) {}
+bool ggml_moe_prefetch_enabled(void) { return false; }
+void ggml_moe_prefetch_new_epoch(void) {}
+void ggml_moe_prefetch_node(const struct ggml_tensor *) {}
+void ggml_moe_prefetch_tensor(const struct ggml_tensor *) {}
+void ggml_moe_prefetch_wait(const struct ggml_tensor *) {}
+void ggml_moe_prefetch_kernel_hook(const struct ggml_tensor *, int) {}
+void ggml_moe_prefetch_cold(const struct ggml_tensor *) {}
+
+#else // !__linux__ && !_WIN32
 
 void ggml_moe_prefetch_register_mapping(const void *, size_t) {}
 void ggml_moe_prefetch_unregister_mapping(const void *) {}

@@ -35,6 +35,9 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth);
 
 float iqk_exp_with_thresh(int n, float * logits, float max, float min);
 
+// index of the first largest value, as std::max_element
+int iqk_argmax(int n, const float * x);
+
 bool iqk_ssm_conv4(int nr, int nc, int nt,
         uint64_t nb01, uint64_t nb10, uint64_t nb11, uint64_t nb21,
         const float * x0, const float * s0, const float * c,
@@ -56,6 +59,14 @@ IQK_API bool iqk_kda(int32_t head_dim, int32_t n_heads, int32_t gqa_ratio, int32
 bool iqk_op_scale_unary_scale(struct ggml_tensor * dst, int ith, int nth);
 
 void iqk_op_multiadd_unary_scale(struct ggml_tensor * dst, int ith, int nth);
+
+void iqk_hc_up_mix_q8_0_r8(
+        int n_embd, int n_tokens, int K, int nadd, float scale,
+        const void * w_up, size_t w_nb1,
+        const void * lo_q8, size_t lo_row_size,
+        const float * xn, size_t xn_stride,
+        float * dst, size_t dst_stride,
+        int ith, int nth);
 
 bool iqk_inkling2_control(struct ggml_tensor * dst, int ith, int nth);
 

@@ -14,6 +14,7 @@
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -75,6 +76,31 @@ inline int mask_effective_nk1(const char * mask, int n_rows, int stride_m, int n
     }
     return ik_max;
 }
+
+#if defined(__AVX2__) && !defined(__AVX512F__)
+// Keep the existing query grouping, K/V packing and reduction order. Skip only
+// complete 128-key suffix tiles whose entire FP16 mask is negative infinity.
+// A single visible key in any row or slot must keep that tile.
+inline int pp_mask_end(const char * mask, int rows, int stride, int nk) {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_PP_FA_TAIL");
+        return env && std::atoi(env) > 0;
+    }();
+    if (!enabled || !mask || stride < 2LL*nk) return nk;
+    const __m256i neg_inf = _mm256_set1_epi16(-1024); // FP16 0xfc00
+    while (nk > 128) {
+        for (int j = rows-1; j >= 0; --j) {
+            const char * row = mask + int64_t(j)*stride + 2LL*(nk-128);
+            for (int x = 0; x < 128; x += 16) {
+                const auto v = _mm256_loadu_si256((const __m256i *)(row + 2*x));
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(v, neg_inf)) != -1) return nk;
+            }
+        }
+        nk -= 128;
+    }
+    return nk;
+}
+#endif
 
 struct BaseHelper {
     BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
@@ -1607,6 +1633,14 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
 #endif
         auto mr = mask;
         int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        if constexpr (Dk == 256 && Dv == 256 && k_step == 128 && q_step >= 8 &&
+                      (std::is_same_v<KHelper, HelperQ8KV<Dk>> || std::is_same_v<KHelper, HelperQ80>) &&
+                      std::is_same_v<VHelper, HelperQ80>) {
+            if (!sinkf && !M && !S && !fms.bias && fms.softcap == 0 && nk1 >= 256 && nq1 >= 32)
+                nk1_eff = pp_mask_end(mr, q_step, stride_m, nk1);
+        }
+#endif
         for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
             fms.set_key_block(k1*k_step);
 #if FA_TIMING

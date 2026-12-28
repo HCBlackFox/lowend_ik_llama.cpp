@@ -21,6 +21,10 @@ struct iqk_exact_cols {
     size_t x_nb2;
 };
 
+IQK_API void iqk_set_dyn_chunk_ctr(void * ctr);
+IQK_API void iqk_set_pp_q7_active(int active);
+IQK_API int  iqk_get_pp_q7_active(void);
+
 IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -93,6 +97,26 @@ IQK_API bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int r
         size_t vnb1, size_t vnb2, size_t vnb3,
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth);
+
+#define IQK_DELTALOG_MAGIC 0x474F4C44u
+#define IQK_DELTALOG_HDR_BYTES 64
+
+struct iqk_deltalog_hdr {
+    uint32_t magic;
+    int32_t  cap;
+    int32_t  len;
+    int32_t  prev_len;
+    int32_t  n_heads;
+    int32_t  head_dim;
+    int32_t  done_heads;
+    int32_t  reserved;
+    float *  base_ptr;
+};
+
+IQK_API size_t iqk_deltalog_bytes(int n_heads, int head_dim, int cap);
+IQK_API void   iqk_deltalog_init(void * buf, int n_heads, int head_dim, int cap);
+IQK_API void   iqk_deltalog_flush_layer(void * buf);
+IQK_API void   iqk_deltalog_reset_layer(void * buf);
 
 IQK_API bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth);
 IQK_API size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread);

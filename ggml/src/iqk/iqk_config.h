@@ -30,7 +30,11 @@
 
 #ifdef _MSC_VER
 #define IQK_NOINLINE __declspec(noinline)
+#if defined(__clang__)
+#define IQK_ALWAYS_INLINE __attribute__((__always_inline__))
+#else
 #define IQK_ALWAYS_INLINE inline
+#endif
 #if !defined __x86_64__ && defined _M_X64
 #define __x86_64__
 #endif

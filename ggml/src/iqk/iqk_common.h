@@ -108,7 +108,7 @@ struct DataInfo {
     int           row0 = 0, col0 = 0;
 
     inline const char * src1_row(int iy) const {
-        if (!row_mapping) return cy + (cur_y + iy)*by;
+        if (!row_mapping || ne11 == 0) return cy + (cur_y + iy)*by;
         int i11 = row_mapping[cur_y + iy].i1 % ne11;
         int i12 = row_mapping[cur_y + iy].i2;
         return cy + (i11 + i12*ne11)*by;
@@ -145,6 +145,7 @@ struct DataInfo {
 };
 
 typedef void (*mul_mat_t)(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x);
+typedef void (*mul_mat_multi_t)(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x, int nrc_y);
 
 #define IQK_MAX_NY 8
 

@@ -10766,7 +10766,7 @@ static bool ggml_backend_vk_supports_buft(ggml_backend_t backend, ggml_backend_b
     return buft_ctx->device == ctx->device;
 }
 
-static bool ggml_backend_vk_offload_op(ggml_backend_t backend, const ggml_tensor * op) {
+static bool ggml_backend_vk_offload_op(ggml_backend_t backend, const ggml_tensor * op) { UNUSED(backend); UNUSED(op); return false;
     const int min_batch_size = 32;
 
     return (op->ne[1] >= min_batch_size && op->op != GGML_OP_GET_ROWS) ||

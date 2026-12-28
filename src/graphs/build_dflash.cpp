@@ -620,7 +620,22 @@ ggml_cgraph * llm_build_context::build_dflash() {
     }
 
     GGML_ASSERT(model.output_mtp != nullptr);
-    ggml_tensor * result = build_output(lctx, ctx0, inpL, model.output_mtp, model.output_norm, cb);
+    ggml_tensor * dflash_output = model.output_mtp;
+    if (is_dflash2 && !lctx.dflash.dspark && dflash_output->extra == nullptr) {
+        static int64_t g_df_vlim = -1;
+        if (g_df_vlim < 0) {
+            const char * e = std::getenv("GGML_DFLASH_VOCAB_LIMIT");
+            g_df_vlim = (e != nullptr) ? std::atoll(e) : 0;
+        }
+        if (g_df_vlim > 0 && g_df_vlim < dflash_output->ne[1]) {
+            const int64_t lim = ((g_df_vlim + 31) / 32) * 32;
+            if (lim < dflash_output->ne[1]) {
+                dflash_output = ggml_view_2d(ctx0, dflash_output,
+                        dflash_output->ne[0], lim, dflash_output->nb[1], 0);
+            }
+        }
+    }
+    ggml_tensor * result = build_output(lctx, ctx0, inpL, dflash_output, model.output_norm, cb);
     if (is_dflash2) {
         if (hparams.f_logit_scale != 0.0f) {
             result = ggml_scale(ctx0, result, hparams.f_logit_scale);

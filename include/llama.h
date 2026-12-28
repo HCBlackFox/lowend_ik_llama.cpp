@@ -710,6 +710,9 @@ extern "C" {
     LLAMA_API const struct llama_vocab* llama_model_get_vocab(const struct llama_model* model);
     LLAMA_API const char* llama_model_chat_template(const struct llama_model* model, const char* name);
     LLAMA_API int32_t llama_n_vocab    (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_mtp_vocab_size(const struct llama_model * model);
+    LLAMA_API const int32_t * llama_model_mtp_vocab_map(const struct llama_model * model);
+    LLAMA_API int32_t llama_get_logits_n_vocab(const struct llama_context * ctx);
     LLAMA_API const struct llama_vocab* llama_get_model_vocab(const struct llama_model* model);
     LLAMA_API const char * llama_vocab_get_text(const struct llama_vocab * vocab, llama_token token);
     LLAMA_API int32_t llama_n_ctx_train(const struct llama_model * model);

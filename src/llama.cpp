@@ -43,6 +43,7 @@
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
+#include "../ggml/src/iqk/iqk_mul_mat.h"
 
 #include <cmath>
 
@@ -386,7 +387,7 @@ ggml_backend_buffer_type_t llama_default_buffer_type_cpu(bool host_buffer) {
 #elif defined(GGML_USE_CPU_HBM)
     buft = ggml_backend_cpu_hbm_buffer_type();
 #elif defined(GGML_USE_VULKAN)
-    if (host_buffer) {
+    if (false && host_buffer) {
         buft = ggml_backend_vk_host_buffer_type();
     }
 #endif
@@ -2418,6 +2419,7 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
 }
 
 bool llama_kv_cache::checkpoint_save(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type) {
+    deltalog_flush_all();
     auto & ckpt = llama_get_ckpt(ckpt_type);
 
     if (!checkpoint_alloc_shadows(ckpt_type, false)) {
@@ -2503,6 +2505,7 @@ bool llama_kv_cache::checkpoint_save(ggml_backend_sched_t sched, llama_ckpt_data
 }
 
 bool llama_kv_cache::checkpoint_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type) {
+    deltalog_reset_all();
     auto & ckpt = llama_get_ckpt(ckpt_type);
     if (!ckpt.saved) {
         LLAMA_LOG_ERROR("%s: no checkpoint saved\n", __func__);
@@ -2735,7 +2738,34 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
                     if (max_tokens > 1) {
                         GGML_ASSERT(ckpt.per_step_ssm[il].empty());
                         GGML_ASSERT(ckpt.per_step_conv[il].empty());
-                        ggml_tensor * t_ssm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t)(max_tokens - 1) * ssm_state_dim);
+                        static int g_dn_deltalog = -1;
+                        if (g_dn_deltalog < 0) {
+                            const char * e = std::getenv("GGML_DN_DELTALOG");
+                            int v = (e != nullptr) ? std::atoi(e) : 0;
+                            if (v == 1) v = 24;
+                            if (v > 64) v = 64;
+                            g_dn_deltalog = (v >= 8) ? v : 0;
+                        }
+                        const int64_t dn_head_dim = model.hparams.ssm_d_state;
+                        const int64_t dn_n_heads  = (dn_head_dim > 0) ? (ssm_state_dim / (dn_head_dim * dn_head_dim)) : 0;
+                        const bool use_deltalog = (g_dn_deltalog > 0 && model.arch == LLM_ARCH_QWEN4EXP &&
+                                ggml_backend_buft_is_host(buft) &&
+                                (dn_head_dim == 64 || dn_head_dim == 128) &&
+                                dn_n_heads > 0 && dn_n_heads * dn_head_dim * dn_head_dim == ssm_state_dim);
+                        ggml_tensor * t_ssm = nullptr;
+                        if (use_deltalog) {
+                            const size_t dlog_bytes = iqk_deltalog_bytes((int) dn_n_heads, (int) dn_head_dim, g_dn_deltalog);
+                            t_ssm = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) dlog_bytes);
+                        } else {
+                            static int g_dn_saved_bf16 = -1;
+                            if (g_dn_saved_bf16 < 0) {
+                                const char * e = std::getenv("GGML_DN_SAVED_BF16");
+                                g_dn_saved_bf16 = (e != nullptr) ? std::atoi(e) : 0;
+                            }
+                            const ggml_type ssm_ckpt_type = (g_dn_saved_bf16 != 0 && model.arch == LLM_ARCH_QWEN4EXP)
+                                ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+                            t_ssm = ggml_new_tensor_1d(ctx, ssm_ckpt_type, (int64_t)(max_tokens - 1) * ssm_state_dim);
+                        }
                         ggml_format_name(t_ssm, "per_step_ssm_l%d", il);
                         ckpt.per_step_ssm[il].push_back(t_ssm);
                     }
@@ -2809,20 +2839,90 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
     }
     llama_per_step_numa_report(numa_plan);
 #endif
+    {
+        const int64_t dn_head_dim = model.hparams.ssm_d_state;
+        const int64_t dn_n_heads  = (dn_head_dim > 0) ? (ssm_state_dim / (dn_head_dim * dn_head_dim)) : 0;
+        const char * e = std::getenv("GGML_DN_DELTALOG");
+        int dlog_cap = (e != nullptr) ? std::atoi(e) : 0;
+        if (dlog_cap == 1) dlog_cap = 24;
+        if (dlog_cap > 64) dlog_cap = 64;
+        int n_dlog = 0;
+        if (dlog_cap >= 8 && dn_head_dim > 0 && dn_n_heads > 0) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (!ckpt.per_step_ssm[il].empty() && ckpt.per_step_ssm[il].front() &&
+                    ckpt.per_step_ssm[il].front()->type == GGML_TYPE_I8 &&
+                    ckpt.per_step_ssm[il].front()->buffer &&
+                    ggml_backend_buffer_is_host(ckpt.per_step_ssm[il].front()->buffer)) {
+                    iqk_deltalog_init(ckpt.per_step_ssm[il].front()->data, (int) dn_n_heads, (int) dn_head_dim, dlog_cap);
+                    ++n_dlog;
+                }
+            }
+            if (n_dlog > 0) {
+                LLAMA_LOG_INFO("%s: DeltaLog enabled on %d layers (cap=%d, n_heads=%lld, head_dim=%lld, FP32-exact rollback)\n",
+                        __func__, n_dlog, dlog_cap, (long long) dn_n_heads, (long long) dn_head_dim);
+            }
+        }
+    }
     return true;
 }
+
+void llama_kv_cache::deltalog_flush_all() {
+    std::vector<void *> to_flush;
+    for (auto & per_step_vec : ckpt.per_step_ssm) {
+        if (per_step_vec.empty() || per_step_vec.front() == nullptr) continue;
+        ggml_tensor * t = per_step_vec.front();
+        if (t->type == GGML_TYPE_I8 && t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+            const auto * hdr = (const iqk_deltalog_hdr *) t->data;
+            if (hdr->magic == IQK_DELTALOG_MAGIC && hdr->len > 0 && hdr->base_ptr != nullptr) {
+                to_flush.push_back(t->data);
+            }
+        }
+    }
+    if (to_flush.empty()) return;
+    const int n = (int) to_flush.size();
+    #pragma omp parallel for schedule(dynamic, 1) if(n >= 4)
+    for (int i = 0; i < n; ++i) {
+        iqk_deltalog_flush_layer(to_flush[i]);
+    }
+}
+
+void llama_kv_cache::deltalog_reset_all() {
+    for (auto & per_step_vec : ckpt.per_step_ssm) {
+        if (per_step_vec.empty() || per_step_vec.front() == nullptr) continue;
+        ggml_tensor * t = per_step_vec.front();
+        if (t->type == GGML_TYPE_I8 && t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+            iqk_deltalog_reset_layer(t->data);
+        }
+    }
+}
+
+struct ggml_host_bf16_restore {
+    float * dst;
+    const uint16_t * src;
+    size_t n_elems;
+};
 
 static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backend_sched_t sched,
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync,
-        std::vector<ggml_host_copy_range> * host_copies) {
+        std::vector<ggml_host_copy_range> * host_copies,
+        std::vector<ggml_host_bf16_restore> * bf16_copies = nullptr) {
     if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
         ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
         ggml_backend_buffer_is_host(per_step_conv->buffer)) {
         const size_t slot_off = slot * s_l->nb[1];
-        host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
-                                 (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
+        if (per_step_ssm->type == GGML_TYPE_BF16 && bf16_copies != nullptr) {
+            const size_t ssm_elems = ssm_bytes / sizeof(float);
+            bf16_copies->push_back({
+                (float *)((char *) s_l->data + slot_off + conv_bytes),
+                (const uint16_t *) per_step_ssm->data + (size_t) step * ssm_elems,
+                ssm_elems
+            });
+        } else {
+            host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
+                                     (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
+        }
         host_copies->push_back({ (char *) s_l->data + slot_off,
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
         return;
@@ -2856,6 +2956,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     std::unordered_set<ggml_backend_t> backends_to_sync;
     // host-resident states are collected and copied at once, in parallel, after the loop
     std::vector<ggml_host_copy_range> host_copies;
+    std::vector<ggml_host_bf16_restore> bf16_copies;
     const uint32_t n_layer = (uint32_t) s_l.size();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -2899,13 +3000,29 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         auto & per_step_conv = ckpt.per_step_conv[il];
         if (!s_l[il]->extra) {
             if (slot >= (uint32_t) s_l[il]->ne[1]) return false;
+            if (per_step_ssm.front()->type == GGML_TYPE_I8 && per_step_ssm.front()->buffer &&
+                ggml_backend_buffer_is_host(per_step_ssm.front()->buffer)) {
+                auto * hdr = (iqk_deltalog_hdr *) per_step_ssm.front()->data;
+                if (hdr->magic == IQK_DELTALOG_MAGIC) {
+                    const int new_len = hdr->prev_len + step + 1;
+                    if (new_len < 0 || new_len > hdr->cap) return false;
+                    hdr->len = new_len;
+                    const size_t conv_bytes = (size_t) per_step_conv.front()->ne[0] /
+                        (size_t) ckpt.per_step_max_allocated * sizeof(float);
+                    const size_t slot_off = slot * s_l[il]->nb[1];
+                    host_copies.push_back({ (char *) s_l[il]->data + slot_off,
+                                            (const char *) per_step_conv.front()->data + (size_t) step * conv_bytes,
+                                            conv_bytes });
+                    continue;
+                }
+            }
             const size_t ssm_bytes = (size_t) per_step_ssm.front()->ne[0] /
                 (size_t) (ckpt.per_step_max_allocated - 1) * sizeof(float);
             const size_t conv_bytes = (size_t) per_step_conv.front()->ne[0] /
                 (size_t) ckpt.per_step_max_allocated * sizeof(float);
             restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                 s_l[il], per_step_ssm.front(), per_step_conv.front(),
-                backends_to_sync, &host_copies);
+                backends_to_sync, &host_copies, &bf16_copies);
         } else {
             auto split_sl = (const ggml_split_tensor_t *) s_l[il]->extra;
             for (int id = 0; id < split_sl->n_device; ++id) {
@@ -2929,6 +3046,19 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         ggml_backend_synchronize(backend);
     }
 
+    if (!bf16_copies.empty()) {
+        const int n_bf16 = (int) bf16_copies.size();
+        #pragma omp parallel for schedule(static) if(n_bf16 >= 4)
+        for (int idx = 0; idx < n_bf16; ++idx) {
+            uint32_t * dst = (uint32_t *) bf16_copies[idx].dst;
+            const uint16_t * src = bf16_copies[idx].src;
+            const size_t n = bf16_copies[idx].n_elems;
+            for (size_t k = 0; k < n; ++k) {
+                dst[k] = (uint32_t) src[k] << 16;
+            }
+        }
+    }
+
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
     if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
@@ -2942,6 +3072,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
 }
 
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
+    cache.deltalog_reset_all();
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].tok = -1;
@@ -2974,6 +3105,9 @@ static bool llama_kv_cache_seq_rm(
 
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
+    if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+        cache.deltalog_reset_all();
+    }
 
     // models like Mamba can't have a state partially erased
     if (cache.recurrent) {
@@ -3070,6 +3204,7 @@ static void llama_kv_cache_seq_cp(
                  llama_seq_id   seq_id_dst,
                     llama_pos   p0,
                     llama_pos   p1) {
+    cache.deltalog_flush_all();
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
 
@@ -3168,6 +3303,9 @@ static void llama_kv_cache_seq_add(
 
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
+    if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+        cache.deltalog_reset_all();
+    }
     // If there is no range then return early to avoid looping over the cache.
     if (p0 == p1) return;
 
@@ -3525,16 +3663,77 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
         new_type = other_type;
         n_interleaved = 1;
     }
+    int64_t target_rows = model.output->ne[1];
+    std::vector<int32_t> shortlist_map;
+    {
+        const char * e_lim = std::getenv("GGML_MTP_VOCAB_LIMIT");
+        const int64_t req_lim = (e_lim != nullptr) ? std::atoll(e_lim) : 0;
+        const char * e_cyr = std::getenv("GGML_MTP_VOCAB_CYR");
+        const int64_t req_cyr = (e_cyr != nullptr) ? std::atoll(e_cyr) : 0;
+        const int64_t align_rows = std::max<int64_t>(32, n_interleaved);
+        if (req_lim > 0 && req_lim < model.output->ne[1]) {
+            int64_t lim = ((req_lim + align_rows - 1) / align_rows) * align_rows;
+            if (lim < model.output->ne[1]) {
+                const int64_t n_voc = model.output->ne[1];
+                std::vector<uint8_t> chosen((size_t)n_voc, 0);
+                shortlist_map.reserve((size_t)lim);
+                // 1. Always include special/control/EOG/user-defined tokens (<|im_end|>, <think>, </think>, etc.)
+                for (int64_t id = 0; id < n_voc && (int64_t)shortlist_map.size() < lim; ++id) {
+                    const llama_token tid = (llama_token)id;
+                    const char * txt = model.vocab.token_get_text(tid);
+                    bool keep = model.vocab.is_control(tid) || model.vocab.is_eog(tid) || model.vocab.is_user_defined(tid);
+                    if (!keep && txt) {
+                        if (std::strcmp(txt, "<think>") == 0 || std::strcmp(txt, "</think>") == 0 ||
+                            (txt[0] == '<' && txt[1] == '|')) {
+                            keep = true;
+                        }
+                    }
+                    if (keep && !chosen[(size_t)id]) {
+                        chosen[(size_t)id] = 1;
+                        shortlist_map.push_back((int32_t)id);
+                    }
+                }
+                // 2. Optionally include top Cyrillic BPE tokens (GPT-2 byte-BPE lead bytes U+00D0 / U+00D1)
+                if (req_cyr > 0) {
+                    int64_t cyr_added = 0;
+                    for (int64_t id = 0; id < n_voc && cyr_added < req_cyr && (int64_t)shortlist_map.size() < lim; ++id) {
+                        if (chosen[(size_t)id]) continue;
+                        const char * txt = model.vocab.token_get_text((llama_token)id);
+                        if (txt && (std::strstr(txt, "\xC3\x90") != nullptr || std::strstr(txt, "\xC3\x91") != nullptr)) {
+                            chosen[(size_t)id] = 1;
+                            shortlist_map.push_back((int32_t)id);
+                            ++cyr_added;
+                        }
+                    }
+                }
+                // 3. Fill remaining slots with lowest-ID BPE tokens (highest-frequency English/Code/ASCII subwords)
+                for (int64_t id = 0; id < n_voc && (int64_t)shortlist_map.size() < lim; ++id) {
+                    if (!chosen[(size_t)id]) {
+                        chosen[(size_t)id] = 1;
+                        shortlist_map.push_back((int32_t)id);
+                    }
+                }
+                std::sort(shortlist_map.begin(), shortlist_map.end());
+                target_rows = (int64_t)shortlist_map.size();
+            }
+        }
+    }
+
     auto nbytes_orig = ggml_nbytes(model.output);
     auto row_size    = ggml_row_size(new_type, model.output->ne[0]);
-    auto nbytes_new  = row_size*ggml_nrows(model.output);
+    auto nbytes_new  = row_size * (size_t)target_rows;
     if (nbytes_new >= nbytes_orig) {
         LLAMA_LOG_WARN("%s: if requantized to %s the output tensor size would be %zu, which is >= the current size %zu => not requantizing\n", __func__, ggml_type_name(new_type), nbytes_new, nbytes_orig);
         return;
     }
 
-    LLAMA_LOG_INFO("====== Creating extra output tensor of type %s for MTP usage. Additional memory required is %.2f MiB\n",
-            ggml_type_name(new_type), nbytes_new/1024./1024.);
+    if (!shortlist_map.empty()) {
+        LLAMA_LOG_INFO("====== Creating extra output tensor of type %s for MTP usage (%lld/%lld vocab shortlist). Additional memory required is %.2f MiB\n",
+                ggml_type_name(new_type), (long long)target_rows, (long long)model.output->ne[1], nbytes_new/1024./1024.);
+    } else {
+        LLAMA_LOG_INFO("====== Creating extra output tensor of type %s for MTP usage. Additional memory required is %.2f MiB\n",
+                ggml_type_name(new_type), nbytes_new/1024./1024.);
+    }
 
     bool is_host = ggml_backend_buffer_is_host(model.output->buffer);
 
@@ -3549,6 +3748,7 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     auto tt_new  = ggml_internal_get_type_traits(new_type);
     auto new_output = std::make_unique<ggml_tensor>(*model.output);
     new_output->type = new_type;
+    new_output->ne[1] = target_rows;
     new_output->nb[0] = tt_new.type_size;
     new_output->nb[1] = row_size;
     new_output->nb[2] = new_output->nb[1] * new_output->ne[1];
@@ -3574,28 +3774,176 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     }
 
     int nthread = std::max<int>(1, std::thread::hardware_concurrency()/2);
+    auto [orig_other_type, orig_interleaved] = interleaved_properties(model.output->type);
+    (void)orig_other_type;
+    int max_interleaved = std::max(n_interleaved, orig_interleaved);
+    ggml_quantize_init(other_type);
 
-    auto compute = [t = model.output, tensor_data, new_data, nthread, new_type, n_interleaved] (int ith) {
-        std::vector<float> work(t->ne[0]*n_interleaved);
-        auto tt_orig = ggml_internal_get_type_traits(t->type);
-        auto tt_new  = ggml_internal_get_type_traits(new_type);
-        iqk_quantize_any(int(t->type), int(new_type),
-                t->ne[0], t->ne[1], t->ne[2], t->ne[3],
-                t->nb[0], t->nb[1], t->nb[2], t->nb[3],
-                tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
-    };
-    std::vector<std::thread> workers(nthread-1);
-    for (int it = 0; it < nthread-1; ++it) workers[it] = std::thread(compute, it);
-    compute(nthread-1);
-    for (auto & w : workers) w.join();
+    if (!shortlist_map.empty()) {
+        auto compute_short = [t = model.output, tensor_data, new_data, nthread, new_type, row_size, n_interleaved, orig_interleaved, &shortlist_map] (int ith) {
+            const int64_t ne0 = t->ne[0];
+            const int64_t n_groups = (int64_t)shortlist_map.size() / n_interleaved;
+            const int64_t per = (n_groups + nthread - 1) / nthread;
+            const int64_t g0 = ith * per;
+            const int64_t g1 = std::min(n_groups, g0 + per);
+            auto tt_orig = ggml_internal_get_type_traits(t->type);
+            auto tt_new  = ggml_internal_get_type_traits(new_type);
+            std::vector<float> tmp_src((size_t)(ne0 * orig_interleaved));
+            std::vector<float> tmp_dst((size_t)(ne0 * n_interleaved));
+            int64_t cached_blk = -1;
+            for (int64_t g = g0; g < g1; ++g) {
+                for (int r = 0; r < n_interleaved; ++r) {
+                    const int64_t src_id  = shortlist_map[(size_t)(g * n_interleaved + r)];
+                    const int64_t src_blk = (src_id / orig_interleaved) * orig_interleaved;
+                    if (src_blk != cached_blk) {
+                        tt_orig.to_float((const char *)tensor_data + src_blk * t->nb[1], tmp_src.data(), ne0 * orig_interleaved);
+                        cached_blk = src_blk;
+                    }
+                    const int64_t off = src_id - src_blk;
+                    std::memcpy(tmp_dst.data() + r * ne0, tmp_src.data() + off * ne0, (size_t)ne0 * sizeof(float));
+                }
+                tt_new.from_float(tmp_dst.data(), (void *)(new_data + g * n_interleaved * row_size), ne0 * n_interleaved);
+            }
+        };
+        std::vector<std::thread> workers(nthread-1);
+        for (int it = 0; it < nthread-1; ++it) workers[it] = std::thread(compute_short, it);
+        compute_short(nthread-1);
+        for (auto & w : workers) w.join();
+    } else {
+        auto compute = [t = model.output, tensor_data, new_data, nthread, new_type, max_interleaved] (int ith) {
+            std::vector<float> work(t->ne[0]*max_interleaved);
+            auto tt_orig = ggml_internal_get_type_traits(t->type);
+            auto tt_new  = ggml_internal_get_type_traits(new_type);
+            iqk_quantize_any(int(t->type), int(new_type),
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                    t->nb[0], t->nb[1], t->nb[2], t->nb[3],
+                    tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
+        };
+        std::vector<std::thread> workers(nthread-1);
+        for (int it = 0; it < nthread-1; ++it) workers[it] = std::thread(compute, it);
+        compute(nthread-1);
+        for (auto & w : workers) w.join();
+    }
 
     if (!is_host) {
         ggml_backend_tensor_set(new_output.get(), new_data, 0, nbytes_new);
     }
 
-    model.output_mtp_ptr = std::move(new_output);
-    model.output_mtp     = model.output_mtp_ptr.get();
+    model.output_mtp_ptr       = std::move(new_output);
+    model.output_mtp           = model.output_mtp_ptr.get();
+    model.output_mtp_vocab_map = std::move(shortlist_map);
 
+}
+
+static void llm_requantize_mtp_experts(llama_model & model) {
+    const char * env_type = std::getenv("GGML_MTP_EXPS_TYPE");
+    if (!env_type || env_type[0] == '\0' || std::strcmp(env_type, "0") == 0) {
+        return;
+    }
+    if (model.hparams.nextn_predict_layers <= 0) {
+        return;
+    }
+    ggml_type new_type = GGML_TYPE_COUNT;
+    if      (std::strcmp(env_type, "iq2_k_r4")   == 0) new_type = GGML_TYPE_IQ2_K_R4;
+    else if (std::strcmp(env_type, "iq2_s_r4")   == 0) new_type = GGML_TYPE_IQ2_S_R4;
+    else if (std::strcmp(env_type, "iq2_xxs_r4") == 0) new_type = GGML_TYPE_IQ2_XXS_R4;
+    else if (std::strcmp(env_type, "iq3_k_r4")   == 0) new_type = GGML_TYPE_IQ3_K_R4;
+    else if (std::strcmp(env_type, "iq3_xxs_r4") == 0) new_type = GGML_TYPE_IQ3_XXS_R4;
+    else if (std::strcmp(env_type, "iq3_s_r4")   == 0) new_type = GGML_TYPE_IQ3_S_R4;
+    else {
+        LLAMA_LOG_WARN("%s: unknown GGML_MTP_EXPS_TYPE='%s'\n", __func__, env_type);
+        return;
+    }
+
+    auto [other_type, n_interleaved] = interleaved_properties(new_type);
+    ggml_quantize_init(other_type);
+    const int nthread = std::max<int>(1, (int) std::thread::hardware_concurrency() / 2);
+
+    const int il_begin = std::max(0, (int) model.hparams.n_layer - (int) model.hparams.nextn_predict_layers);
+    const int il_end   = (int) model.layers.size();
+    size_t total_orig = 0, total_new = 0;
+
+    auto req_one = [&](ggml_tensor * t) {
+        if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) return;
+        if (t->type == new_type || t->ne[1] % n_interleaved != 0) return;
+
+        const size_t nbytes_orig = ggml_nbytes(t);
+        const size_t row_size    = ggml_row_size(new_type, t->ne[0]);
+        const size_t nbytes_new  = row_size * (size_t) t->ne[1] * (size_t) t->ne[2] * (size_t) t->ne[3];
+        if (nbytes_new >= nbytes_orig) return;
+
+        ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nbytes_new);
+        if (!new_buf) {
+            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB for %s\n", __func__, nbytes_new / 1048576.0, t->name);
+            return;
+        }
+        model.bufs.push_back(new_buf);
+        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        char * new_data = (char *) ggml_backend_buffer_get_base(new_buf);
+
+        auto [orig_other_type, orig_interleaved] = interleaved_properties(t->type);
+        (void) orig_other_type;
+        const int max_interleaved = std::max(n_interleaved, orig_interleaved);
+
+        auto compute = [t, new_data, nthread, new_type, max_interleaved](int ith) {
+            std::vector<float> work((size_t) t->ne[0] * (size_t) max_interleaved);
+            auto tt_orig = ggml_internal_get_type_traits(t->type);
+            auto tt_new  = ggml_internal_get_type_traits(new_type);
+            iqk_quantize_any(int(t->type), int(new_type),
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                    t->nb[0], t->nb[1], t->nb[2], t->nb[3],
+                    t->data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
+        };
+        std::vector<std::thread> workers(nthread - 1);
+        for (int it = 0; it < nthread - 1; ++it) workers[it] = std::thread(compute, it);
+        compute(nthread - 1);
+        for (auto & w : workers) w.join();
+
+        auto tt_new = ggml_internal_get_type_traits(new_type);
+        t->type   = new_type;
+        t->nb[0]  = tt_new.type_size;
+        t->nb[1]  = row_size;
+        t->nb[2]  = t->nb[1] * t->ne[1];
+        t->nb[3]  = t->nb[2] * t->ne[2];
+        t->buffer = new_buf;
+        t->data   = new_data;
+
+        total_orig += nbytes_orig;
+        total_new  += nbytes_new;
+
+        if (const char * dump_dir = std::getenv("GGML_DUMP_MTP_EXPS_DIR"); dump_dir && dump_dir[0] != '\0') {
+            std::string bin_path = std::string(dump_dir) + "/" + std::string(t->name) + ".bin";
+            if (FILE * fp = std::fopen(bin_path.c_str(), "wb")) {
+                std::fwrite(new_data, 1, nbytes_new, fp);
+                std::fclose(fp);
+            }
+            std::string meta_path = std::string(dump_dir) + "/meta.txt";
+            if (FILE * fm = std::fopen(meta_path.c_str(), "a")) {
+                std::fprintf(fm, "%s %d %zu\n", t->name, (int)new_type, nbytes_new);
+                std::fclose(fm);
+            }
+            LLAMA_LOG_INFO("====== Dumped MTP tensor %s (%s, %zu bytes) to %s\n",
+                    t->name, ggml_type_name(new_type), nbytes_new, bin_path.c_str());
+        }
+    };
+
+    for (int il = il_begin; il < il_end; ++il) {
+        req_one(model.layers[il].ffn_up_exps);
+        req_one(model.layers[il].ffn_gate_exps);
+        req_one(model.layers[il].ffn_down_exps);
+        req_one(model.layers[il].ffn_up_gate_exps);
+    }
+
+    if (total_orig > 0) {
+        LLAMA_LOG_INFO("====== Requantized MTP draft layer blk.%d experts to %s: %.2f MiB -> %.2f MiB (saved %.2f MiB)\n",
+                il_begin, ggml_type_name(new_type),
+                total_orig / 1048576.0, total_new / 1048576.0, (total_orig - total_new) / 1048576.0);
+        if (const char * exit_env = std::getenv("GGML_DUMP_MTP_EXPS_EXIT"); exit_env && std::strcmp(exit_env, "1") == 0) {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::exit(0);
+        }
+    }
 }
 
 // Compute the combined wkv_b tensor of one layer from the current wk_b/wv_b
@@ -5765,7 +6113,7 @@ static bool llm_load_tensors(
     if (ml.defer_ple && !ml.ple_tensor_index.empty() && (!use_mmap_buffer || mmap_disabled)) {
         keep_ple_mapping = true;
         ml.use_mmap = true;
-        ml.defer_copy_dense = !ml.repack_tensors;
+        ml.defer_copy_dense = true;
         model.defer_ple_copies = !mmap_disabled;
         if (mmap_disabled && !ml.repack_tensors) {
             LLAMA_LOG_WARN("%s: mmap is disabled: file mappings are kept for %.2f GiB of deferred tables\n",
@@ -6165,6 +6513,9 @@ static bool llm_load_tensors(
                 llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
     }
+    if (!dry_run && model.arch == LLM_ARCH_QWEN4EXP) {
+        llm_requantize_mtp_experts(model);
+    }
     if (const auto & nt_dim0_tensors = cth->get_nt_dim0_tensors(); !dry_run && !nt_dim0_tensors.empty()) {
         llm_process_nt_dim0_tensors(model, nt_dim0_tensors);
     }
@@ -6219,30 +6570,175 @@ static bool llm_load_tensors(
         int n_repacked = 0;
         int n_skipped = 0;
         if (!ml.use_mmap || keep_ple_mapping) {
-            // row views of a file weight keep the file type
-            std::unordered_set<const ggml_tensor *> viewed_weights;
+            auto repack_group_rows = [](ggml_type rt) -> int64_t {
+                switch (rt) {
+                    case GGML_TYPE_BF16_R16:
+                    case GGML_TYPE_Q8_K_R16:
+                    case GGML_TYPE_IQ3_KS_R16:
+                    case GGML_TYPE_Q8_0_R16:
+                    case GGML_TYPE_Q8_K128_R16:
+                        return 16;
+                    case GGML_TYPE_Q8_K_R8:
+                    case GGML_TYPE_Q8_KV_R8:
+                    case GGML_TYPE_Q8_0_R8:
+                    case GGML_TYPE_Q4_0_R8:
+                    case GGML_TYPE_Q2_0_R8:
+                    case GGML_TYPE_IQ4_XS_R8:
+                    case GGML_TYPE_MXFP4_R8:
+                    case GGML_TYPE_Q1_0_G128_R8:
+                    case GGML_TYPE_PQ2_0_R8:
+                    case GGML_TYPE_PTQ1_0_R8:
+                        return 8;
+                    default:
+                        return 4;
+                }
+            };
+            std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> weight_views;
             for (auto& it : model.tensors_by_name) {
                 if (it.second->view_src && ml.get_weight(ggml_get_name(it.second->view_src))) {
-                    viewed_weights.insert(it.second->view_src);
+                    weight_views[it.second->view_src].push_back(it.second);
                 }
             }
             for (auto& it : model.tensors_by_name) {
-                if (ggml_backend_buffer_is_host(it.second->buffer)) {
-                    auto orig_type = it.second->type;
-                    if (it.second->view_src || viewed_weights.count(it.second)) continue;
-                    if (tensor_is_file_aliased(it.second)) {
-                        if ((ggml_type) iqk_repacked_type(it.second) != it.second->type) {
-                            ++n_skipped;
-                        }
-                        continue;
+                auto * t = it.second;
+                if (!t->buffer || !ggml_backend_buffer_is_host(t->buffer)) continue;
+                if (t->view_src) continue;
+                auto orig_type = t->type;
+                if (tensor_is_file_aliased(t)) {
+                    if ((ggml_type) iqk_repacked_type(t) != t->type) {
+                        ++n_skipped;
                     }
-                    iqk_repack_tensor(it.second);
-                    if (it.second->type != orig_type) ++n_repacked;
+                    continue;
                 }
+                auto vw_it = weight_views.find(t);
+                if (vw_it != weight_views.end()) {
+                    auto & views = vw_it->second;
+                    const ggml_type rtype = (ggml_type) iqk_repacked_type(t);
+                    bool can_repack_base = (rtype != orig_type);
+                    const bool is_padded_hc_down_inject = can_repack_base &&
+                        orig_type == GGML_TYPE_Q8_0 && t->ne[1] == 264 &&
+                        std::strstr(ggml_get_name(t), "_down_inject.weight") != nullptr;
+                    if (can_repack_base && !is_padded_hc_down_inject) {
+                        const int64_t nr = repack_group_rows(rtype);
+                        for (auto * v : views) {
+                            if (v->type != orig_type || v->ne[0] != t->ne[0] || v->nb[1] != t->nb[1] ||
+                                v->ne[2] != 1 || v->ne[3] != 1 ||
+                                (v->view_offs % t->nb[1]) != 0 ||
+                                ((int64_t)(v->view_offs / t->nb[1]) % nr) != 0 ||
+                                (v->ne[1] % nr) != 0) {
+                                can_repack_base = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (can_repack_base) {
+                        iqk_repack_tensor(t);
+                        if (t->type != orig_type) {
+                            for (auto * v : views) {
+                                v->type = t->type;
+                            }
+                            ++n_repacked;
+                        }
+                    } else {
+                        // Repack individual non-overlapping aligned row views (e.g. hc_*_down 256 rows inside 260-row base)
+                        bool disjoint = true;
+                        for (size_t i = 0; i < views.size() && disjoint; ++i) {
+                            const size_t a0 = views[i]->view_offs;
+                            const size_t a1 = a0 + ggml_nbytes(views[i]);
+                            for (size_t j = i + 1; j < views.size(); ++j) {
+                                const size_t b0 = views[j]->view_offs;
+                                const size_t b1 = b0 + ggml_nbytes(views[j]);
+                                if (a0 < b1 && b0 < a1) {
+                                    disjoint = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (disjoint) {
+                            for (auto * v : views) {
+                                if (v->data && v->buffer && ggml_backend_buffer_is_host(v->buffer)) {
+                                    auto vorig = v->type;
+                                    iqk_repack_tensor(v);
+                                    if (v->type != vorig) ++n_repacked;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                iqk_repack_tensor(t);
+                if (t->type != orig_type) ++n_repacked;
             }
         }
         LLAMA_LOG_INFO("============ Repacked %d tensors (%d skipped file-aliased)\n", n_repacked, n_skipped);
     }
+
+#if defined(_WIN32)
+    const char * mlock_env   = std::getenv("GGML_WIN_MLOCK_MIB");
+    const char * prewarm_env = std::getenv("GGML_WIN_PREWARM_HOT");
+    const bool do_mlock   = (mlock_env && mlock_env[0] != '\0' && std::strcmp(mlock_env, "0") != 0);
+    const bool do_prewarm = (prewarm_env && prewarm_env[0] != '\0' && std::strcmp(prewarm_env, "0") != 0);
+    if (do_mlock || do_prewarm) {
+        const char * tiers_env = std::getenv("GGML_WIN_MLOCK_EXP_TIERS");
+        const bool use_tiers = (!tiers_env || std::strcmp(tiers_env, "0") != 0);
+        std::vector<llama_win_mlock_range> mlock_ranges;
+        mlock_ranges.reserve(model.tensors_by_name.size() * 2);
+        for (const auto & it : model.tensors_by_name) {
+            const struct ggml_tensor * t = it.second;
+            if (!t || !t->data || t->view_src != nullptr) continue;
+            if (!t->buffer || !ggml_backend_buffer_is_host(t->buffer)) continue;
+            const char * tname = it.first.c_str();
+            // Skip giant sparse lookup tables (token_embd ~970 MiB, PLE ~10.73 GiB)
+            if (std::strcmp(tname, "token_embd.weight") == 0) continue;
+            if (std::strstr(tname, "per_layer_token_embd") != nullptr) continue;
+            if (std::strstr(tname, "_exps") != nullptr) {
+                // For SSD-LLaMA packed experts (nb[2] > ne[1]*nb[1]), ffn_up_exps already spans the
+                // complete contiguous [up|gate|down] triplet per expert — skip gate/down duplicates.
+                const bool is_packed_exp = (t->ne[2] > 1 && (size_t) t->nb[2] > (size_t) t->ne[1] * (size_t) t->nb[1]);
+                if (is_packed_exp && std::strstr(tname, "ffn_up_exps") == nullptr) continue;
+                if (std::strncmp(tname, "blk.40.", 7) == 0) {
+                    mlock_ranges.push_back({ t->data, ggml_nbytes(t), 1 });
+                } else if (use_tiers && t->ne[2] == 256 && t->nb[2] > 0) {
+                    // Zipfian hot tiers across ALL 40 layers simultaneously:
+                    // prio 2: experts[0..63]   (top 25% = 67.7% hits, 2.82 GiB)
+                    // prio 3: experts[64..127] (top 50% = 88.7% hits, +2.82 GiB)
+                    // prio 4: experts[128..175](top 69% = 96.2% hits, +2.11 GiB)
+                    // prio 5: experts[176..199](top 78% = 98.3% hits, +1.08 GiB)
+                    // experts[200..255] (coldest 1.7%, 2.45 GiB) stay unlocked in Standby RAM.
+                    const char * base = (const char *) t->data;
+                    const size_t stride = (size_t) t->nb[2];
+                    mlock_ranges.push_back({ (void *)(base +   0 * stride), 64 * stride, 2 });
+                    mlock_ranges.push_back({ (void *)(base +  64 * stride), 64 * stride, 3 });
+                    mlock_ranges.push_back({ (void *)(base + 128 * stride), 48 * stride, 4 });
+                    mlock_ranges.push_back({ (void *)(base + 176 * stride), 24 * stride, 5 });
+                } else {
+                    mlock_ranges.push_back({ t->data, ggml_nbytes(t), 2 });
+                }
+            } else {
+                const char * tgt_vlim_e = std::getenv("GGML_TARGET_VOCAB_LIMIT");
+                const int64_t tgt_vlim = (tgt_vlim_e != nullptr) ? std::atoll(tgt_vlim_e) : 0;
+                if (t == model.output && tgt_vlim > 0 && t->ne[1] == 248320 && tgt_vlim < 248040) {
+                    const int64_t lim = ((tgt_vlim + 3) / 4) * 4;
+                    const char * base = (const char *) t->data;
+                    mlock_ranges.push_back({ (void *) base, (size_t) lim * t->nb[1], 0 });
+                    mlock_ranges.push_back({ (void *)(base + (size_t) 248040 * t->nb[1]), (size_t) 280 * t->nb[1], 0 });
+                } else {
+                    mlock_ranges.push_back({ t->data, ggml_nbytes(t), 0 });
+                }
+            }
+        }
+        if (model.output_mtp && model.output_mtp != model.output && model.output_mtp->data &&
+            model.output_mtp->buffer && ggml_backend_buffer_is_host(model.output_mtp->buffer)) {
+            mlock_ranges.push_back({ model.output_mtp->data, ggml_nbytes(model.output_mtp), 0 });
+        }
+        if (do_mlock) {
+            llama_win_selective_mlock(mlock_ranges, mlock_env);
+        }
+        if (do_prewarm) {
+            llama_win_prewarm_hot(mlock_ranges, prewarm_env);
+        }
+    }
+#endif
 
     if (model.arch == LLM_ARCH_BITNET) {
         auto set_scale = [] (ggml_tensor * w, ggml_tensor * s) {
@@ -9211,6 +9707,26 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
         tim1 = ggml_time_us();
 #endif
+        // Flush any deferred DeltaLog updates into s_l before any non-speculative/PP/multi-seq batch
+        if (cparams.mtp_op_type == MTP_OP_NONE) {
+            bool single_seq = (u_batch.n_tokens > 0);
+            if (single_seq && u_batch.n_seq_id && u_batch.seq_id) {
+                const llama_seq_id sid0 = (u_batch.n_seq_id[0] > 0) ? u_batch.seq_id[0][0] : -1;
+                for (int32_t ti = 0; ti < u_batch.n_tokens; ++ti) {
+                    if (u_batch.n_seq_id[ti] != 1 || u_batch.seq_id[ti][0] != sid0) {
+                        single_seq = false;
+                        break;
+                    }
+                }
+            }
+            const bool deltalog_batch = lctx.kv_self.save_per_step_ssm &&
+                    u_batch.n_tokens > 1 &&
+                    (int) u_batch.n_tokens <= lctx.kv_self.ckpt.per_step_max_allocated &&
+                    single_seq;
+            if (!deltalog_batch) {
+                lctx.kv_self.deltalog_flush_all();
+            }
+        }
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
         try {
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
@@ -9351,20 +9867,49 @@ static int llama_decode_internal(
                     GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
                     GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
 
+                    const int64_t res_n_vocab = res->ne[0];
+                    GGML_ASSERT(res_n_vocab <= n_vocab);
+                    const bool is_tgt_shortlist = (cparams.mtp_op_type == MTP_OP_NONE &&
+                            lctx.model.arch == LLM_ARCH_QWEN4EXP &&
+                            n_vocab == 248320 && res_n_vocab < n_vocab && res_n_vocab > 280);
+                    lctx.logits_n_vocab = is_tgt_shortlist ? (int32_t) n_vocab : (int32_t) res_n_vocab;
+
+                    auto copy_one_row = [&](int32_t i_out, int64_t src_row) {
+                        float * dst_row = logits_out + (int64_t) i_out * n_vocab;
+                        if (is_tgt_shortlist) {
+                            const int64_t lim = res_n_vocab - 280;
+                            constexpr int64_t tail_start = 248040;
+                            ggml_backend_tensor_get_async(backend_res, res, dst_row,
+                                    (size_t)(src_row * res_n_vocab) * sizeof(float), (size_t) lim * sizeof(float));
+                            ggml_backend_tensor_get_async(backend_res, res, dst_row + tail_start,
+                                    (size_t)(src_row * res_n_vocab + lim) * sizeof(float), (size_t) 280 * sizeof(float));
+                            for (int64_t v = lim; v < tail_start; ++v) {
+                                dst_row[v] = -1e9f;
+                            }
+                        } else {
+                            ggml_backend_tensor_get_async(backend_res, res, dst_row,
+                                    (size_t)(src_row * res_n_vocab) * sizeof(float), (size_t) res_n_vocab * sizeof(float));
+                        }
+                    };
+
                     if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
                         int32_t i_out = 0;
                         if (u_batch.logits && !embd_pooled) {
                             for (uint32_t i = 0; i < n_tokens; i++) {
                                 if (u_batch.logits[i]) {
-                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                                    copy_one_row(i_out, i);
                                     i_out++;
                                 }
                             }
                         } else if (cur_token + n_tokens >= n_tokens_all) {
-                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                            copy_one_row(0, n_tokens - 1);
                         }
-                    } else {
+                    } else if (res_n_vocab == n_vocab) {
                         ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
+                    } else {
+                        for (int32_t i_out = 0; i_out < n_outputs_new; ++i_out) {
+                            copy_one_row(i_out, i_out);
+                        }
                     }
                 }
             }
@@ -12067,6 +12612,18 @@ enum llama_pooling_type llama_pooling_type(const struct llama_context * ctx) {
 
 int32_t llama_n_vocab(const struct llama_model * model) {
     return model->hparams.n_vocab;
+}
+
+int32_t llama_model_mtp_vocab_size(const struct llama_model * model) {
+    return (int32_t) model->output_mtp_vocab_map.size();
+}
+
+const int32_t * llama_model_mtp_vocab_map(const struct llama_model * model) {
+    return model->output_mtp_vocab_map.empty() ? nullptr : model->output_mtp_vocab_map.data();
+}
+
+int32_t llama_get_logits_n_vocab(const struct llama_context * ctx) {
+    return ctx->logits_n_vocab > 0 ? ctx->logits_n_vocab : ctx->model.hparams.n_vocab;
 }
 
 int32_t llama_n_ctx_train(const struct llama_model * model) {
@@ -15261,6 +15818,7 @@ static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llam
         return 0;
     }
     llama_synchronize(ctx);
+    ctx->kv_self.deltalog_flush_all();
 
     data_ctx.write_kv_cache(ctx, seq_id, flags);
 
@@ -15287,6 +15845,7 @@ static size_t llama_state_seq_set_data_internal(struct llama_context * ctx, llam
         return SIZE_MAX;
     }
     llama_synchronize(ctx);
+    ctx->kv_self.deltalog_reset_all();
 
     data_ctx.read_kv_cache(ctx, dest_seq_id, flags);
 

@@ -463,9 +463,39 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
             auto c1 = (const char *)src1->data + ir*src1->nb[2];
             auto cy = (      char *)dst->data + ir* dst->nb[1];
             auto  y = (     float *)cy;
+            auto ids = (const int *)(cids + ir*src3->nb[1]);
+#if defined(__AVX2__) && defined(__FMA__)
+            if (ne01 <= 16) {
+                const float * ptrs[16];
+                float sv[16];
+                for (int j = 0; j < ne01; ++j) {
+                    ptrs[j] = (const float *)(c0 + (size_t)j * src0->nb[1]);
+                    const float * x1 = (const float *)(c1 + (size_t)j * src1->nb[1]);
+                    sv[j] = scales[ids[j]] * x1[0];
+                }
+                int k = 0;
+                for (; k + 16 <= ne00; k += 16) {
+                    __m256 vs0 = _mm256_set1_ps(sv[0]);
+                    __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0] + k),     vs0);
+                    __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0] + k + 8), vs0);
+                    for (int j = 1; j < ne01; ++j) {
+                        __m256 vsj = _mm256_set1_ps(sv[j]);
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(ptrs[j] + k),     vsj, a0);
+                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ptrs[j] + k + 8), vsj, a1);
+                    }
+                    _mm256_storeu_ps(y + k,     a0);
+                    _mm256_storeu_ps(y + k + 8, a1);
+                }
+                for (; k < ne00; ++k) {
+                    float acc = ptrs[0][k] * sv[0];
+                    for (int j = 1; j < ne01; ++j) acc += ptrs[j][k] * sv[j];
+                    y[k] = acc;
+                }
+                continue;
+            }
+#endif
             auto x0 = (const float *)c0;
             auto x1 = (const float *)c1;
-            auto ids = (const int *)(cids + ir*src3->nb[1]);
             float s = scales[ids[0]] * x1[0];
             for (int k = 0; k < ne00; ++k) y[k] = x0[k] * s;
             for (int j = 1; j < ne01; ++j) {
@@ -487,6 +517,36 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
         auto c1 = (const char *)src1->data + ir*src1->nb[2];
         auto cy = (      char *)dst->data + ir* dst->nb[1];
         auto  y = (     float *)cy;
+#if defined(__AVX2__) && defined(__FMA__)
+        if (ne01 <= 16) {
+            const float * ptrs[16];
+            float sv[16];
+            for (int j = 0; j < ne01; ++j) {
+                ptrs[j] = (const float *)(c0 + (size_t)j * src0->nb[1]);
+                const float * x1 = (const float *)(c1 + (size_t)j * src1->nb[1]);
+                sv[j] = x1[0];
+            }
+            int k = 0;
+            for (; k + 16 <= ne00; k += 16) {
+                __m256 vs0 = _mm256_set1_ps(sv[0]);
+                __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0] + k),     vs0);
+                __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(ptrs[0] + k + 8), vs0);
+                for (int j = 1; j < ne01; ++j) {
+                    __m256 vsj = _mm256_set1_ps(sv[j]);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(ptrs[j] + k),     vsj, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ptrs[j] + k + 8), vsj, a1);
+                }
+                _mm256_storeu_ps(y + k,     a0);
+                _mm256_storeu_ps(y + k + 8, a1);
+            }
+            for (; k < ne00; ++k) {
+                float acc = ptrs[0][k] * sv[0];
+                for (int j = 1; j < ne01; ++j) acc += ptrs[j][k] * sv[j];
+                y[k] = acc;
+            }
+            continue;
+        }
+#endif
         auto x0 = (const float *)c0;
         auto x1 = (const float *)c1;
         for (int k = 0; k < ne00; ++k) y[k] = x0[k] * x1[0];
@@ -631,6 +691,34 @@ float iqk_exp_with_thresh_impl(int n, float * logits, float max, float min) {
 }
 }
 
+int iqk_argmax(int n, const float * x) {
+#ifdef __AVX2__
+    int i = 0, best = 0;
+    constexpr int k_block = 1024;
+    for (; i + k_block <= n; i += k_block) {
+        float max = x[best];
+        __m256 vm[4];
+        for (int k = 0; k < 4; ++k) vm[k] = _mm256_set1_ps(max);
+        for (int j = i; j < i + k_block; j += 32) {
+            // running max is second operand: max_ps preserves it when logit is NaN
+            for (int k = 0; k < 4; ++k) vm[k] = _mm256_max_ps(_mm256_loadu_ps(x + j + 8*k), vm[k]);
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, _mm256_max_ps(_mm256_max_ps(vm[0], vm[1]), _mm256_max_ps(vm[2], vm[3])));
+        for (int k = 0; k < 8; ++k) max = std::max(max, tmp[k]);
+        if (max > x[best]) {
+            for (best = i; x[best] != max; ++best);
+        }
+    }
+    for (; i < n; ++i) {
+        if (x[i] > x[best]) best = i;
+    }
+    return best;
+#else
+    return (int) (std::max_element(x, x + n) - x);
+#endif
+}
+
 float iqk_exp_with_thresh(int n, float * logits, float max, float min) {
     return iqk_exp_with_thresh_impl(n, logits, max, min);
     //if (n < (1 << 16)) return iqk_exp_with_thresh_impl(n, logits, max, min);
@@ -656,6 +744,116 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
     int dr16 = (nr16 + nth - 1)/nth;
     int ir0  = ith*dr16;
     int ir1  = std::min(nr16, ir0 + dr16);
+    if (ir0 >= ir1) return true;
+
+    // Cache-friendly contiguous-channel streaming: avoids 32 KiB power-of-2 L1D/L2 conflict misses
+    // and DTLB thrashing when nr=8192 (32 KiB stride between tokens).
+    if (nb10 == sizeof(float)) {
+        const int ch0 = 16 * ir0;
+        const int nch = 16 * (ir1 - ir0);
+        const size_t s0_stride = nb01 / sizeof(float);
+        const size_t x_stride  = nb11 / sizeof(float);
+        const size_t c_stride  = nb21 / sizeof(float);
+
+        thread_local std::vector<float> tl_buf;
+        const size_t needed = (size_t)nch * 7 + 16;
+        if (tl_buf.size() < needed) {
+            tl_buf.resize(needed);
+        }
+        // 32-byte align base pointer
+        uintptr_t p_raw = (uintptr_t)tl_buf.data();
+        float * base = (float *)((p_raw + 31u) & ~(uintptr_t)31u);
+        float * c0 = base;
+        float * c1 = base + nch;
+        float * c2 = base + 2 * nch;
+        float * c3 = base + 3 * nch;
+        float * h0 = base + 4 * nch;
+        float * h1 = base + 5 * nch;
+        float * h2 = base + 6 * nch;
+
+        const float * s0_ptr = s0_in + (size_t)ch0 * s0_stride;
+        const float * c_ptr  = c_in  + (size_t)ch0 * c_stride;
+        for (int j = 0; j < nch; ++j) {
+            h0[j] = s0_ptr[(size_t)j * s0_stride + 0];
+            h1[j] = s0_ptr[(size_t)j * s0_stride + 1];
+            h2[j] = s0_ptr[(size_t)j * s0_stride + 2];
+            c0[j] = c_ptr[(size_t)j * c_stride + 0];
+            c1[j] = c_ptr[(size_t)j * c_stride + 1];
+            c2[j] = c_ptr[(size_t)j * c_stride + 2];
+            c3[j] = c_ptr[(size_t)j * c_stride + 3];
+        }
+
+        float * p0 = h0;
+        float * p1 = h1;
+        float * p2 = h2;
+        float * y_base = (dst_silu == nullptr ? dst : dst_silu) + ch0;
+
+        for (int it = 0; it < nt - 1; ++it) {
+            const float * x_row = x0_in + (size_t)it * x_stride + ch0;
+            float * y_row = y_base + (size_t)it * nr;
+            for (int j = 0; j < nch; j += 16) {
+                __m256 v3_0 = _mm256_loadu_ps(x_row + j);
+                __m256 v3_1 = _mm256_loadu_ps(x_row + j + 8);
+                __m256 sum0 = _mm256_mul_ps(_mm256_load_ps(p0 + j),     _mm256_load_ps(c0 + j));
+                __m256 sum1 = _mm256_mul_ps(_mm256_load_ps(p0 + j + 8), _mm256_load_ps(c0 + j + 8));
+                sum0 = _mm256_fmadd_ps(_mm256_load_ps(p1 + j),     _mm256_load_ps(c1 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(_mm256_load_ps(p1 + j + 8), _mm256_load_ps(c1 + j + 8), sum1);
+                sum0 = _mm256_fmadd_ps(_mm256_load_ps(p2 + j),     _mm256_load_ps(c2 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(_mm256_load_ps(p2 + j + 8), _mm256_load_ps(c2 + j + 8), sum1);
+                sum0 = _mm256_fmadd_ps(v3_0, _mm256_load_ps(c3 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(v3_1, _mm256_load_ps(c3 + j + 8), sum1);
+                _mm256_store_ps(p0 + j,     v3_0);
+                _mm256_store_ps(p0 + j + 8, v3_1);
+                if (dst_silu) {
+                    sum0 = v_silu(sum0);
+                    sum1 = v_silu(sum1);
+                }
+                _mm256_storeu_ps(y_row + j,     sum0);
+                _mm256_storeu_ps(y_row + j + 8, sum1);
+            }
+            float * tmp = p0;
+            p0 = p1;
+            p1 = p2;
+            p2 = tmp;
+        }
+        // Final token (it = nt - 1): compute output AND write final conv state [p0, p1, p2, x_last]
+        {
+            const float * x_row = x0_in + (size_t)(nt - 1) * x_stride + ch0;
+            float * y_row = y_base + (size_t)(nt - 1) * nr;
+            float * s_dst = dst + (size_t)ch0 * c_stride + (size_t)nr * nt;
+            for (int j = 0; j < nch; j += 16) {
+                __m256 v3_0 = _mm256_loadu_ps(x_row + j);
+                __m256 v3_1 = _mm256_loadu_ps(x_row + j + 8);
+                __m256 sum0 = _mm256_mul_ps(_mm256_load_ps(p0 + j),     _mm256_load_ps(c0 + j));
+                __m256 sum1 = _mm256_mul_ps(_mm256_load_ps(p0 + j + 8), _mm256_load_ps(c0 + j + 8));
+                sum0 = _mm256_fmadd_ps(_mm256_load_ps(p1 + j),     _mm256_load_ps(c1 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(_mm256_load_ps(p1 + j + 8), _mm256_load_ps(c1 + j + 8), sum1);
+                sum0 = _mm256_fmadd_ps(_mm256_load_ps(p2 + j),     _mm256_load_ps(c2 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(_mm256_load_ps(p2 + j + 8), _mm256_load_ps(c2 + j + 8), sum1);
+                sum0 = _mm256_fmadd_ps(v3_0, _mm256_load_ps(c3 + j),     sum0);
+                sum1 = _mm256_fmadd_ps(v3_1, _mm256_load_ps(c3 + j + 8), sum1);
+                // Store final conv state BEFORE y_row overwrite (safe even when dst_silu == x0_in!)
+                float x_tmp[16];
+                _mm256_storeu_ps(x_tmp,     v3_0);
+                _mm256_storeu_ps(x_tmp + 8, v3_1);
+                for (int k = 0; k < 16; ++k) {
+                    float * sf = s_dst + (size_t)(j + k) * c_stride;
+                    sf[0] = p0[j + k];
+                    sf[1] = p1[j + k];
+                    sf[2] = p2[j + k];
+                    sf[3] = x_tmp[k];
+                }
+                if (dst_silu) {
+                    sum0 = v_silu(sum0);
+                    sum1 = v_silu(sum1);
+                }
+                _mm256_storeu_ps(y_row + j,     sum0);
+                _mm256_storeu_ps(y_row + j + 8, sum1);
+            }
+        }
+        return true;
+    }
+
     __m256 vs[8], vc[8];
     float aux[64];
     for (int ir = ir0; ir < ir1; ++ir) {
@@ -1235,21 +1433,37 @@ bool iqk_op_scale_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
 namespace {
 #ifdef __AVX2__
 inline void multi_add_unary_64(int ne0, int nsum, const float * gate, const float * up, float * dst, float scale) {
-    __m256 acc[8] = {};
-    auto one  = _mm256_set1_ps(1.0f);
-    auto zero = _mm256_setzero_ps();
-    for (int row = 0; row < nsum; ++row) {
-        for (int j = 0; j < 8; ++j) {
-            auto g = _mm256_loadu_ps(gate + 8*j);
-            auto u = _mm256_loadu_ps(up   + 8*j);
-            g = _mm256_add_ps(one, v_expf(_mm256_sub_ps(zero, g)));
-            acc[j] = _mm256_add_ps(acc[j], _mm256_div_ps(u, g));
+    const __m256 one  = _mm256_set1_ps(1.0f);
+    const __m256 two  = _mm256_set1_ps(2.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 vs   = _mm256_set1_ps(scale);
+    const __m256 vmax_e = _mm256_set1_ps(80.0f);
+    const __m256 vmin_e = _mm256_set1_ps(-80.0f);
+    // Process 16 floats (2 YMM accumulators) at a time: zero YMM register spills with v_expf,
+    // and Newton-Raphson rcp (~22-bit FP32 accuracy, 3x higher throughput than vdivps on Zen 2).
+    // Clamp -gate to [-80, 80] so exp(-gate) is always finite (prevents INF * rcp(INF) = NaN!).
+    for (int off = 0; off < 64; off += 16) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        const float * g_ptr = gate + off;
+        const float * u_ptr = up   + off;
+        for (int row = 0; row < nsum; ++row) {
+            __m256 ng0 = _mm256_max_ps(vmin_e, _mm256_min_ps(vmax_e, _mm256_sub_ps(zero, _mm256_loadu_ps(g_ptr))));
+            __m256 ng1 = _mm256_max_ps(vmin_e, _mm256_min_ps(vmax_e, _mm256_sub_ps(zero, _mm256_loadu_ps(g_ptr + 8))));
+            __m256 g0 = _mm256_add_ps(one, v_expf(ng0));
+            __m256 g1 = _mm256_add_ps(one, v_expf(ng1));
+            __m256 r0 = _mm256_rcp_ps(g0);
+            __m256 r1 = _mm256_rcp_ps(g1);
+            r0 = _mm256_mul_ps(r0, _mm256_fnmadd_ps(g0, r0, two));
+            r1 = _mm256_mul_ps(r1, _mm256_fnmadd_ps(g1, r1, two));
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(u_ptr),     r0, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(u_ptr + 8), r1, acc1);
+            g_ptr += ne0;
+            u_ptr += ne0;
         }
-        gate += ne0;
-        up   += ne0;
+        _mm256_storeu_ps(dst + off,     _mm256_mul_ps(vs, acc0));
+        _mm256_storeu_ps(dst + off + 8, _mm256_mul_ps(vs, acc1));
     }
-    auto vs = _mm256_set1_ps(scale);
-    for (int j = 0; j < 8; ++j) _mm256_storeu_ps(dst + 8*j, _mm256_mul_ps(vs, acc[j]));
 }
 #else
 inline void multi_add_unary_64(int ne0, int nsum, const float * gate, const float * up, float * dst, float scale) {

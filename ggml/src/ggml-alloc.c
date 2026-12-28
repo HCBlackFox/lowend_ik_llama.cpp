@@ -119,6 +119,7 @@ struct ggml_dyn_tallocr {
     int n_free_blocks;
     struct free_block free_blocks[MAX_FREE_BLOCKS];
     size_t max_size;
+    size_t hc_stream_size;
 
 #ifdef GGML_ALLOCATOR_DEBUG
     struct {
@@ -157,13 +158,15 @@ static size_t ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * alloc, size_t siz
 
     size_t max_avail = 0;
 
-    // find the best fitting free block besides the last block
+    // Normally best fit. For the HC candidate, prefer the highest fitting
+    // hole and put stream-sized tensors at its high end. This leaves the
+    // lower part available when adjacent short-lived inputs are released.
     int best_fit_block = -1;
     size_t best_fit_size = SIZE_MAX;
     for (int i = 0; i < alloc->n_free_blocks - 1; i++) {
         struct free_block * block = &alloc->free_blocks[i];
         max_avail = MAX(max_avail, block->size);
-        if (block->size >= size && block->size <= best_fit_size) {
+        if (block->size >= size && (alloc->hc_stream_size || block->size <= best_fit_size)) {
             best_fit_block = i;
             best_fit_size = block->size;
         }
@@ -187,8 +190,12 @@ static size_t ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * alloc, size_t siz
 
     struct free_block * block = &alloc->free_blocks[best_fit_block];
     size_t offset = block->offset;
-    block->offset = offset + size;
     block->size -= size;
+    if (alloc->hc_stream_size && size >= alloc->hc_stream_size && best_fit_block < alloc->n_free_blocks - 1) {
+        offset += block->size;
+    } else {
+        block->offset += size;
+    }
     if (block->size == 0) {
         // remove block if empty
         alloc->n_free_blocks--;
@@ -301,6 +308,7 @@ static void ggml_dyn_tallocr_reset(struct ggml_dyn_tallocr * alloc) {
     alloc->free_blocks[0].offset = 0;
     alloc->free_blocks[0].size = SIZE_MAX/2; // restrict maximum size of a measure allocator to half size_t max to avoid overflows
     alloc->max_size = 0;
+    alloc->hc_stream_size = 0;
 }
 
 static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment) {
@@ -311,6 +319,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment) {
         /*.n_free_blocks = */ 0,
         /*.free_blocks   = */ {{0}},
         /*.max_size      = */ 0,
+        /*.hc_stream_size = */ 0,
 #ifdef GGML_ALLOCATOR_DEBUG
         /*.allocated_tensors = */ {{0}},
 #endif
@@ -567,7 +576,51 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
 
-static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+static bool ggml_gallocr_hc_pair_alloc_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * p = getenv("GGML_PP_HC_PAIR");
+        const char * a = getenv("GGML_PP_HC_PAIR_ALLOC");
+        const int p_on = (p && atoi(p) > 0) ? 1 : 0;
+        const int a_on = (a != NULL) ? (atoi(a) != 0 ? 1 : 0) : p_on;
+        cached = (p_on && a_on) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool ggml_gallocr_is_hc_pair_head(const struct ggml_cgraph * graph, int i) {
+    if (i < 0 || i + 2 >= graph->n_nodes) return false;
+    const struct ggml_tensor * f    = graph->nodes[i];
+    const struct ggml_tensor * view = graph->nodes[i + 1];
+    const struct ggml_tensor * norm = graph->nodes[i + 2];
+    if (f->op != GGML_OP_FMA || f->ne[2] < 32 || f->op_params[0] != 1 ||
+        f->ne[0] != 2048 || f->ne[1] != 4 || f->ne[3] != 1) return false;
+    if (view->op != GGML_OP_RESHAPE || view->src[0] != f ||
+        view->ne[0] != 8192 || view->ne[1] != f->ne[2] || view->ne[2] != 1 || view->ne[3] != 1) return false;
+    if (norm->op != GGML_OP_FUSED_RMS_NORM || norm->src[0] != view ||
+        norm->op_params[1] != 4 || !ggml_are_same_shape(view, norm)) return false;
+    return f->src[1] != NULL && f->src[2] != NULL;
+}
+
+static void ggml_gallocr_release_parent(ggml_gallocr_t galloc, struct ggml_tensor * parent) {
+    if (parent == NULL) return;
+    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+    p_hn->n_children -= 1;
+    if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+        if (ggml_is_view(parent)) {
+            struct ggml_tensor * view_src = parent->view_src;
+            struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+            view_src_hn->n_views -= 1;
+            if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
+                ggml_gallocr_free_node(galloc, view_src);
+            }
+        } else if (p_hn->allocated) {
+            ggml_gallocr_free_node(galloc, parent);
+        }
+    }
+}
+
+static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool hc_pair_alloc) {
     // clear hash tables
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
@@ -608,6 +661,16 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             // allocate explicit inputs
             if (src->flags & GGML_TENSOR_FLAG_INPUT) {
                 ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i));
+            }
+        }
+    }
+
+    if (hc_pair_alloc) {
+        for (int i = 0; i + 2 < graph->n_nodes; i++) {
+            if (ggml_gallocr_is_hc_pair_head(graph, i)) {
+                struct ggml_tensor * f = graph->nodes[i];
+                ggml_gallocr_hash_get(galloc, f->src[1])->n_children += 1;
+                ggml_gallocr_hash_get(galloc, f->src[2])->n_children += 1;
             }
         }
     }
@@ -671,6 +734,12 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             }
             AT_PRINTF("\n");
         }
+
+        if (hc_pair_alloc && i >= 2 && ggml_gallocr_is_hc_pair_head(graph, i - 2)) {
+            struct ggml_tensor * f = graph->nodes[i - 2];
+            ggml_gallocr_release_parent(galloc, f->src[1]);
+            ggml_gallocr_release_parent(galloc, f->src[2]);
+        }
     }
 }
 
@@ -695,8 +764,32 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
     }
 
-    // allocate in hash table
-    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    // Measure before committing any backend memory. Pinning the additional
+    // inputs can fragment an otherwise reusable full-stream block. Only
+    // accept the pinned layout if it fits the unpinned high-water mark.
+    const bool pair = ggml_gallocr_hc_pair_alloc_enabled();
+    size_t stream_size = 0;
+    if (pair && galloc->n_buffers == 1 && ggml_backend_buft_is_host(galloc->bufts[0])) {
+        for (int i = 0; i + 2 < graph->n_nodes; ++i) {
+            if (ggml_gallocr_is_hc_pair_head(graph, i)) {
+                stream_size = ggml_nbytes(graph->nodes[i]);
+                break;
+            }
+        }
+    }
+    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, pair && !stream_size);
+    if (stream_size) {
+        struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[0];
+        const size_t budget = alloc->max_size;
+        ggml_dyn_tallocr_reset(alloc);
+        alloc->hc_stream_size = stream_size;
+        ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, true);
+        if (alloc->max_size > budget) {
+            // ggml_pp_hc_pair checks disjointness and declines unsafe fusions.
+            ggml_dyn_tallocr_reset(alloc);
+            ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, false);
+        }
+    }
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
