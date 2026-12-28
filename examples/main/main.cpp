@@ -879,8 +879,12 @@ int main(int argc, char ** argv) {
                 llama_batch batch = {};
                 if (need_prompt_target_features) {
                     batch = llama_batch_init(n_eval, 0, 1);
+                    // As in server_slot::need_embd, Qwen4Exp emits all MTP hidden rows
+                    // independently of which tokens request logits.
+                    const bool sparse_logits = llama_model_is_qwen4exp(model) &&
+                            params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
                     for (int j = 0; j < n_eval; ++j) {
-                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, true);
+                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, !sparse_logits || j == n_eval - 1);
                     }
                 } else {
                     batch = llama_batch_get_one(&embd[i], n_eval, n_past, 0);

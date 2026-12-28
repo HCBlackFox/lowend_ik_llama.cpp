@@ -2,6 +2,7 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-delta-net.h"
+#include "../llama-ridgefill.h"
 #include "../llama-spec-features-dflash.h"
 
 #include <cmath>
@@ -505,7 +506,8 @@ static ggml_tensor * qwen4exp_qsa_mask(
         ggml_tensor       * KQ_mask,
         int                 il,
         const llm_build_cb & cb,
-        ggml_tensor      ** top_k_out) {
+        ggml_tensor      ** top_k_out,
+        bool                cache_only = false) {
     const llama_hparams  & hparams = bctx.hparams;
     const llama_model    & model   = bctx.model;
     const llama_kv_cache & kv_self = bctx.kv_self;
@@ -524,7 +526,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
 
     const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
     const int32_t width = top_k_cells + r - 1;
-    const bool need_q_idx = (width < n_kv);
+    const bool need_q_idx = !cache_only && (width < n_kv);
 
     // the cached indexer keys are raw: pooling precedes both the norm and the rotation
     // Expand indexer_k_proj and indexer_q_proj consecutively so ggml fuses their shared cur quantization & barrier.
@@ -829,6 +831,66 @@ static bool qwen4exp_qsa_gather(
     return true;
 }
 
+static void qwen4exp_ridgefill_kv_store(
+        llm_build_context & bctx,
+        ggml_context      * ctx0,
+        llama_context     & lctx,
+        ggml_cgraph       * gf,
+        ggml_tensor       * cur,
+        ggml_tensor       * inp_pos,
+        int                 il,
+        const llm_build_cb & cb) {
+    const llama_hparams  & hparams = bctx.hparams;
+    const llama_cparams  & cparams = bctx.cparams;
+    const llama_model    & model   = bctx.model;
+    const llama_kv_cache & kv_self = bctx.kv_self;
+
+    // The Qwen4 HC mixer already normalized cur. Match build_std_attention's
+    // null norm and rope factors, including per-layer RoPE settings.
+    ggml_tensor * Kcur = llm_build_context::llm_build_lora_mm(lctx, ctx0, model.layers[il].wk, cur);
+    cb(Kcur, "Kcur", il);
+    ggml_tensor * Vcur = llm_build_context::llm_build_lora_mm(lctx, ctx0, model.layers[il].wv, cur);
+    cb(Vcur, "Vcur", il);
+    ggml_build_forward_expand(gf, Kcur);
+    ggml_build_forward_expand(gf, Vcur);
+
+    const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, Kcur->ne[0] / n_embd_head_k, bctx.n_tokens);
+    if (model.layers[il].attn_k_norm) {
+        Kcur = llm_build_context::llm_build_norm(ctx0, Kcur, hparams,
+                model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, cb, il);
+        cb(Kcur, "Kcur_normed", il);
+    }
+
+    int sections[GGML_MROPE_SECTIONS];
+    std::copy(hparams.rope_sections.begin(), hparams.rope_sections.begin() + GGML_MROPE_SECTIONS, sections);
+    const float base = hparams.has_rope_freq_base_per_layer ? hparams.rope_freq_base_per_layer[il] : cparams.rope_freq_base;
+    Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,
+            hparams.rope_n_rot(il), sections, bctx.rope_type, bctx.n_ctx_orig, base, hparams.rope_freq_scale_train,
+            bctx.ext_factor, bctx.attn_factor, bctx.beta_fast, bctx.beta_slow);
+    cb(Kcur, "Kcur_roped", il);
+
+    if (cparams.k_cache_hadamard) {
+        if (int block_size = model.hadamard_size_k(il); block_size > 0) {
+            Kcur = ggml_hadamard(ctx0, Kcur, block_size);
+            cb(Kcur, "Kcur_hadamard", il);
+        }
+    }
+    if (cparams.v_cache_hadamard) {
+        if (int block_size = model.hadamard_size_v(il); block_size > 0) {
+            Vcur = ggml_hadamard(ctx0, Vcur, block_size);
+        }
+    }
+
+    ggml_build_forward_expand(gf, Kcur);
+    ggml_build_forward_expand(gf, Vcur);
+
+    const bool compacted = kv_self.is_compacted(il);
+    const int32_t store_head = compacted ? bctx.swa_head : bctx.kv_head;
+    llm_build_context::llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf,
+            Kcur, Vcur, bctx.n_tokens, store_head, cb, il);
+}
+
 ggml_cgraph * llm_build_context::build_qwen4exp() {
 
     ggml_cgraph * gf = new_graph_custom();
@@ -942,6 +1004,34 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
     }
 
+    // RidgeFill (arXiv:2611.09709): opt-in prefix prefill late-layer cache fill & calibration.
+    const bool rf_supported = !is_mtp && !lctx.dflash.capture && model.split_mode != LLAMA_SPLIT_MODE_GRAPH;
+    const bool cal_ridgefill = rf_supported && llama_ridgefill_cal_enabled() && n_tokens >= 16;
+    const bool use_ridgefill = rf_supported && !cal_ridgefill &&
+            llama_ridgefill_should_fill_ubatch(is_mtp, n_tokens, n_outputs, n_embd, n_layer_end);
+    const int32_t rf_split = (use_ridgefill || cal_ridgefill)
+            ? llama_ridgefill_split_layer(n_layer_end)
+            : n_layer_end;
+    ggml_tensor * rf_h_split = nullptr;
+    ggml_tensor * rf_last_pred = nullptr;
+
+    auto store_ridgefill_state = [&](ggml_tensor * input, int il) {
+        if (hparams.is_recurrent(il)) {
+            delta_opt->build_layer_attn_linear(ctx0, gf, input, nullptr, il, cb,
+                    /* external_residual */ true,
+                    hparams.ssm_output_gate_silu ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_SIGMOID,
+                    /* cache_only */ true);
+        } else {
+            if (hparams.is_qsa(il)) {
+                ggml_tensor * top_k = nullptr;
+                qwen4exp_qsa_mask(*this, ctx0, lctx, gf, input, inp_pos, KQ_mask, il, cb, &top_k,
+                        /* cache_only */ true);
+            }
+            qwen4exp_ridgefill_kv_store(*this, ctx0, lctx, gf, input, inp_pos, il, cb);
+        }
+        rf_last_pred = input;
+    };
+
     for (int il = n_layer_begin; il < n_layer_end; ++il) {
         ggml_tensor * inject = nullptr;
 
@@ -953,6 +1043,26 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             per_step_ple = lctx.kv_self.ckpt.per_step_ple[il][0];
         }
 
+        if (use_ridgefill && il > rf_split) {
+            // Predict layer `il` sequence-mixer input from h_S via int8 ridge map, update only caches,
+            // and skip attention output, HC combine, and the entire MoE FFN.
+            ggml_tensor * cur_pred = llama_ridgefill_build_project(ctx0, rf_h_split, il);
+            cb(cur_pred, "rf_pred", il);
+
+            if (hparams.is_ple(il)) {
+                ggml_tensor * ple_in = ggml_repeat_4d(ctx0,
+                        ggml_reshape_3d(ctx0, cur_pred, n_embd, 1, n_tokens),
+                        n_embd, hc, n_tokens, 1);
+                ggml_tensor * ple_out = qwen4exp_ple(*this, ctx0, gf, lctx, model, hparams, *delta_opt,
+                        ple_in, lctx.inp_ple_rows, kv_self.s_l[il], ple_reset_state, ple_reset_pos,
+                        n_embd, n_tokens, il, cb, per_step_ple, shared_ple_emb);
+                ggml_build_forward_expand(gf, ple_out);
+            }
+
+            store_ridgefill_state(cur_pred, il);
+            continue;
+        }
+
         if (hparams.is_ple(il)) {
             res_hc = qwen4exp_ple(*this, ctx0, gf, lctx, model, hparams, *delta_opt, res_hc, lctx.inp_ple_rows,
                     kv_self.s_l[il], ple_reset_state, ple_reset_pos, n_embd, n_tokens, il, cb, per_step_ple, shared_ple_emb);
@@ -962,6 +1072,15 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_attn_norm, model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,   model.layers[il].hc_attn_inject,
                 &inject, n_embd, il, cb);
+        if (cal_ridgefill && il >= rf_split) {
+            cur = llama_ridgefill_build_cal_tap(ctx0, cur, il, rf_split, n_layer_end);
+        }
+        if (use_ridgefill && il == rf_split) {
+            // Layer `rf_split` already has exact h_S: update its cache only and skip its FFN.
+            rf_h_split = cur;
+            store_ridgefill_state(cur, il);
+            continue;
+        }
         if (!is_mtp && lctx.dflash.capture && lctx.dflash.capture->attn_input && il > 0 &&
                 llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il - 1)) {
             cb(cur, "l_out", il - 1);
@@ -1124,6 +1243,23 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    if (use_ridgefill) {
+        // Prefix ubatch (n_outputs == 0): caches for all layers [0, n_layer_end) are populated.
+        // MTP consumes every target row. Approximate prefix hidden states by
+        // repeating the prediction across streams. Tail rows use the full model.
+        if (lctx.cparams.mtp && hparams.n_embd_out > hparams.n_embd) {
+            ggml_tensor * mtp_src = rf_last_pred
+                    ? ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, rf_last_pred, n_embd, 1, n_tokens),
+                            n_embd, hc, n_tokens, 1)
+                    : res_hc;
+            ggml_tensor * flat = ggml_reshape_2d(ctx0, mtp_src, hc * n_embd, n_tokens);
+            cb(flat, "result_mtp_embd", -1);
+            ggml_set_output(flat);
+            ggml_build_forward_expand(gf, flat);
+        }
         return gf;
     }
 

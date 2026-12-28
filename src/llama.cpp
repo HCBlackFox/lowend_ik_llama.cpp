@@ -7854,7 +7854,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         auto tim1 = ggml_time_us();
 #endif
         const int64_t n_tokens = batch.n_tokens;
+        // Qwen4 prefix microbatches can update caches without any logit rows.
         if (n_tokens > 1 && !cparams.mtp && lctx.n_outputs < n_tokens &&
+                !(lctx.model.arch == LLM_ARCH_QWEN4EXP && lctx.n_outputs == 0) &&
                 !llm_arch_requires_all_graph_output_rows(lctx.model.arch)) {
             GGML_ASSERT(lctx.inp_out_ids && "every model that can must skip unused outputs");
         }

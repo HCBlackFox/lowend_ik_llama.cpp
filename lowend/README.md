@@ -28,6 +28,10 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
 
 ---
 
+### Experimental prompt approximation
+
+[RidgeFill calibration and local results](RIDGEFILL.md) cover a separate opt-in Qwen4Exp path. The initial split-16 maps failed a prefix recall check. Keep RidgeFill disabled for normal use.
+
 ## Verified Benchmarks (Qwen4-35B-A3B `IQ3_XXS`)
 
 ### Desktop — Intel Core i7-9700KF (8C/8T Coffee Lake, 32 GB DDR4-2700, `-t 7 -tb 7`, `DIO=0`)

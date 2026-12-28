@@ -4095,7 +4095,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     result->n_batch = llm.n_tokens;
 
     // add on pooling layer
-    if (lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
+    const bool cache_only_qwen4 = lctx.model.arch == LLM_ARCH_QWEN4EXP && llm.n_outputs == 0 && !lctx.cparams.mtp;
+    if (!cache_only_qwen4 && lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
         (lctx.model.hparams.nextn_predict_layers > 0 || lctx.model.mtp))) {
         result = llm.append_pooling(result);
     }
