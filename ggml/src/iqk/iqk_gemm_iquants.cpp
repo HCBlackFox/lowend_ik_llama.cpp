@@ -1895,6 +1895,47 @@ static void mul_mat_iq2_s_r4_q8_k_16(int n, const void * vx, size_t bx, const Da
     }
 }
 
+#if !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+// Exact halved iq3xxs_grid: every byte of iq3xxs_grid is even in {4,12,20,28,36,44,52,62},
+// so iq3xxs_grid_half[i] == iq3xxs_grid[i] >> 1 has bytes in {2,6,10,14,18,22,26,31} with max
+// adjacent-pair sum 57. Scaling dl by 0.50f instead of 0.25f is 0-ULP bit-exact while bounding
+// 4-way int16 sums to 4 * 57 * 128 = 29,184 <= 32,767 (single vpmaddwd, zero overflow).
+alignas(64) static const uint32_t iq3xxs_grid_half[256] = {
+    0x02020202u, 0x0202020au, 0x02020212u, 0x02020606u, 0x0202060eu, 0x0202061fu, 0x02020a02u, 0x02020a0au,
+    0x02020e06u, 0x0202120au, 0x02021f0eu, 0x02021f16u, 0x02060206u, 0x0206020eu, 0x02060602u, 0x0206060au,
+    0x02060a06u, 0x02060a16u, 0x02060e02u, 0x02060e0au, 0x02061206u, 0x02061612u, 0x02061f02u, 0x020a0202u,
+    0x020a020au, 0x020a0212u, 0x020a0606u, 0x020a0a02u, 0x020a0a0au, 0x020a0e06u, 0x020a0e0eu, 0x020a0e1fu,
+    0x020a1606u, 0x020a161fu, 0x020a1f16u, 0x020e0206u, 0x020e021fu, 0x020e0602u, 0x020e060au, 0x020e0a16u,
+    0x020e1f02u, 0x0212060eu, 0x02120e1fu, 0x02121212u, 0x0212161fu, 0x02121f0eu, 0x02121f16u, 0x02160206u,
+    0x0216021fu, 0x02160e0au, 0x0216160au, 0x021a0e16u, 0x021a1a12u, 0x021f0602u, 0x021f0612u, 0x021f061au,
+    0x021f120eu, 0x021f1a06u, 0x06020206u, 0x0602020eu, 0x06020602u, 0x0602060au, 0x06020a06u, 0x06020a0eu,
+    0x06020e02u, 0x06020e0au, 0x06020e12u, 0x0602121fu, 0x06021602u, 0x06060202u, 0x0606020au, 0x06060606u,
+    0x06060a02u, 0x06060a0au, 0x060a0206u, 0x060a020eu, 0x060a0602u, 0x060a060au, 0x060a0a06u, 0x060a0e02u,
+    0x060a1f0au, 0x060e0202u, 0x060e020au, 0x060e0a02u, 0x060e0e06u, 0x060e121au, 0x060e1a1au, 0x06120206u,
+    0x06120216u, 0x06121602u, 0x06160a02u, 0x06160a12u, 0x0616121au, 0x06161f06u, 0x061a0216u, 0x061f0a0au,
+    0x061f1202u, 0x0a020202u, 0x0a02020au, 0x0a020606u, 0x0a02060eu, 0x0a020a02u, 0x0a020a0au, 0x0a020a1au,
+    0x0a020e06u, 0x0a02120au, 0x0a060206u, 0x0a06020eu, 0x0a060216u, 0x0a060602u, 0x0a06060au, 0x0a060a06u,
+    0x0a060e02u, 0x0a061a0eu, 0x0a061a1fu, 0x0a061f02u, 0x0a0a0202u, 0x0a0a020au, 0x0a0a0606u, 0x0a0a061fu,
+    0x0a0a0a02u, 0x0a0a0a0au, 0x0a0a0e1fu, 0x0a0a1202u, 0x0a0a1616u, 0x0a0e0206u, 0x0a0e0602u, 0x0a0e0612u,
+    0x0a0e1f02u, 0x0a0e1f12u, 0x0a120e16u, 0x0a12160eu, 0x0a16020eu, 0x0a160a1fu, 0x0a161206u, 0x0a161f12u,
+    0x0a1f0206u, 0x0a1f020eu, 0x0a1f061au, 0x0a1f1216u, 0x0e020206u, 0x0e020602u, 0x0e02060au, 0x0e020a06u,
+    0x0e020a0eu, 0x0e021602u, 0x0e021a16u, 0x0e021f0au, 0x0e060202u, 0x0e06020au, 0x0e060a02u, 0x0e060e06u,
+    0x0e061212u, 0x0e06121au, 0x0e0a0206u, 0x0e0a020eu, 0x0e0a0602u, 0x0e0a0a16u, 0x0e0a160au, 0x0e0a1f0au,
+    0x0e0e0606u, 0x0e0e0e0eu, 0x0e120e02u, 0x0e12121fu, 0x0e121f0au, 0x0e160202u, 0x0e16021au, 0x0e160a0au,
+    0x0e161616u, 0x0e1a0612u, 0x0e1a0e1au, 0x0e1a1a0eu, 0x0e1f0e0eu, 0x0e1f1a02u, 0x12020212u, 0x1202061fu,
+    0x12020e16u, 0x12020e1fu, 0x1202160eu, 0x1202161fu, 0x12061f12u, 0x120a0a02u, 0x120a0e1fu, 0x120a1202u,
+    0x120a1a02u, 0x120a1a1au, 0x120e021fu, 0x120e1216u, 0x12120212u, 0x12121606u, 0x12121a12u, 0x12160a16u,
+    0x1216120eu, 0x12161f02u, 0x121f0216u, 0x121f0602u, 0x121f060au, 0x121f0e02u, 0x1602060au, 0x16021206u,
+    0x16021f02u, 0x16060202u, 0x1606021au, 0x16060a1au, 0x16061616u, 0x160a0612u, 0x160a0e0au, 0x160a1f0au,
+    0x160e020au, 0x160e160eu, 0x16120602u, 0x16120a0eu, 0x16120a1fu, 0x16121f0au, 0x1616020au, 0x16160e06u,
+    0x161a1602u, 0x161f0a12u, 0x161f120au, 0x1a020a12u, 0x1a021212u, 0x1a02121au, 0x1a021a12u, 0x1a060a06u,
+    0x1a061a06u, 0x1a0a061fu, 0x1a0a1a12u, 0x1a0e0e02u, 0x1a0e0e1au, 0x1a121212u, 0x1a160216u, 0x1a16160au,
+    0x1a1a0e0eu, 0x1a1f020eu, 0x1a1f0a06u, 0x1f02020eu, 0x1f020216u, 0x1f02021fu, 0x1f020602u, 0x1f020e0au,
+    0x1f02160au, 0x1f060a1au, 0x1f061202u, 0x1f0a060au, 0x1f0a1216u, 0x1f0a160au, 0x1f0e0202u, 0x1f0e0616u,
+    0x1f0e0e0eu, 0x1f0e1a02u, 0x1f120a06u, 0x1f121206u, 0x1f160202u, 0x1f16020au, 0x1f160a12u, 0x1f1a0e02u,
+};
+#endif
+
 #ifdef HAVE_FANCY_SIMD
 static void mul_mat_iq3_xxs_r4_q8_k_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%4 == 0);
@@ -1987,9 +2028,13 @@ static void mul_mat_iq3_xxs_r4_q8_k(int n, const void * vx, size_t bx, const Dat
     auto smask = _mm256_set1_epi64x(0x8040201008040201);
     auto sign_shuffle = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0x0000000000000000);
     auto m4 = _mm256_set1_epi8(4);
-#ifndef HAVE_VNNI256
-    auto m1 = _mm256_set1_epi16(1);
 #endif
+#if !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+    const uint32_t * grid = iq3xxs_grid_half;
+    const __m128 vscale_d = _mm_set1_ps(0.50f);
+#else
+    const uint32_t * grid = iq3xxs_grid;
+    const __m128 vscale_d = _mm_set1_ps(0.25f);
 #endif
     __m256  acc[nrc_y] = {};
     __m256i isum[nrc_y] = {};
@@ -1997,17 +2042,17 @@ static void mul_mat_iq3_xxs_r4_q8_k(int n, const void * vx, size_t bx, const Dat
     for (int ix = 0; ix < nrc_x; ix += 4) {
         auto iq3 = (const block_iq3_xxs_r4 *)((const char *)vx + (ix+0)*bx);
         for (int ibl = 0; ibl < nbl; ++ibl) { // Block of 256
-            auto dl = _mm_mul_ps(_mm_set1_ps(0.25f), _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq3[ibl].d))); // TODO: absorb the 0.25 factor into d when quantizing/repacking
+            auto dl = _mm_mul_ps(vscale_d, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq3[ibl].d)));
             auto d4 = _mm256_set_m128(dl, dl);
             for (int ib = 0; ib < QK_K/32; ++ib) {
-                qx[0] = _mm256_set_epi32(iq3xxs_grid[iq3[ibl].qs[32*ib+ 7]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 6]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 5]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 4]],
-                                         iq3xxs_grid[iq3[ibl].qs[32*ib+ 3]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 2]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 1]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 0]]);
-                qx[1] = _mm256_set_epi32(iq3xxs_grid[iq3[ibl].qs[32*ib+15]], iq3xxs_grid[iq3[ibl].qs[32*ib+14]], iq3xxs_grid[iq3[ibl].qs[32*ib+13]], iq3xxs_grid[iq3[ibl].qs[32*ib+12]],
-                                         iq3xxs_grid[iq3[ibl].qs[32*ib+11]], iq3xxs_grid[iq3[ibl].qs[32*ib+10]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 9]], iq3xxs_grid[iq3[ibl].qs[32*ib+ 8]]);
-                qx[2] = _mm256_set_epi32(iq3xxs_grid[iq3[ibl].qs[32*ib+23]], iq3xxs_grid[iq3[ibl].qs[32*ib+22]], iq3xxs_grid[iq3[ibl].qs[32*ib+21]], iq3xxs_grid[iq3[ibl].qs[32*ib+20]],
-                                         iq3xxs_grid[iq3[ibl].qs[32*ib+19]], iq3xxs_grid[iq3[ibl].qs[32*ib+18]], iq3xxs_grid[iq3[ibl].qs[32*ib+17]], iq3xxs_grid[iq3[ibl].qs[32*ib+16]]);
-                qx[3] = _mm256_set_epi32(iq3xxs_grid[iq3[ibl].qs[32*ib+31]], iq3xxs_grid[iq3[ibl].qs[32*ib+30]], iq3xxs_grid[iq3[ibl].qs[32*ib+29]], iq3xxs_grid[iq3[ibl].qs[32*ib+28]],
-                                         iq3xxs_grid[iq3[ibl].qs[32*ib+27]], iq3xxs_grid[iq3[ibl].qs[32*ib+26]], iq3xxs_grid[iq3[ibl].qs[32*ib+25]], iq3xxs_grid[iq3[ibl].qs[32*ib+24]]);
+                qx[0] = _mm256_set_epi32(grid[iq3[ibl].qs[32*ib+ 7]], grid[iq3[ibl].qs[32*ib+ 6]], grid[iq3[ibl].qs[32*ib+ 5]], grid[iq3[ibl].qs[32*ib+ 4]],
+                                         grid[iq3[ibl].qs[32*ib+ 3]], grid[iq3[ibl].qs[32*ib+ 2]], grid[iq3[ibl].qs[32*ib+ 1]], grid[iq3[ibl].qs[32*ib+ 0]]);
+                qx[1] = _mm256_set_epi32(grid[iq3[ibl].qs[32*ib+15]], grid[iq3[ibl].qs[32*ib+14]], grid[iq3[ibl].qs[32*ib+13]], grid[iq3[ibl].qs[32*ib+12]],
+                                         grid[iq3[ibl].qs[32*ib+11]], grid[iq3[ibl].qs[32*ib+10]], grid[iq3[ibl].qs[32*ib+ 9]], grid[iq3[ibl].qs[32*ib+ 8]]);
+                qx[2] = _mm256_set_epi32(grid[iq3[ibl].qs[32*ib+23]], grid[iq3[ibl].qs[32*ib+22]], grid[iq3[ibl].qs[32*ib+21]], grid[iq3[ibl].qs[32*ib+20]],
+                                         grid[iq3[ibl].qs[32*ib+19]], grid[iq3[ibl].qs[32*ib+18]], grid[iq3[ibl].qs[32*ib+17]], grid[iq3[ibl].qs[32*ib+16]]);
+                qx[3] = _mm256_set_epi32(grid[iq3[ibl].qs[32*ib+31]], grid[iq3[ibl].qs[32*ib+30]], grid[iq3[ibl].qs[32*ib+29]], grid[iq3[ibl].qs[32*ib+28]],
+                                         grid[iq3[ibl].qs[32*ib+27]], grid[iq3[ibl].qs[32*ib+26]], grid[iq3[ibl].qs[32*ib+25]], grid[iq3[ibl].qs[32*ib+24]]);
                 auto sas = _mm_loadu_si128((const __m128i *)iq3[ibl].sas + ib);
                 auto scales = _mm_and_si128(sas, _mm_set1_epi8(1));
 #ifdef HAVE_VNNI256
@@ -2015,11 +2060,13 @@ static void mul_mat_iq3_xxs_r4_q8_k(int n, const void * vx, size_t bx, const Dat
 #else
                 scales = _mm_maddubs_epi16(scales, _mm_set1_epi32(0x10080402));
                 scales = _mm_add_epi32(_mm_madd_epi16(_mm_set1_epi16(1), scales), _mm_set1_epi32(1));
-                //auto t1 = _mm_or_si128(_mm_and_si128(scales, _mm_set1_epi32(0x00000001)), _mm_srli_epi32(_mm_and_si128(scales, _mm_set1_epi32(0x00000100)), 7));
-                //auto t2 = _mm_or_si128(_mm_srli_epi32(_mm_and_si128(scales, _mm_set1_epi32(0x00010000)), 14), _mm_srli_epi32(_mm_and_si128(scales, _mm_set1_epi32(0x01000000)), 21));
-                //scales = _mm_or_si128(_mm_slli_epi32(_mm_or_si128(t1, t2), 1), _mm_set1_epi32(1));
 #endif
+#if !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+                const __m128i sc16_4 = _mm_packs_epi32(scales, scales);
+                const __m256i sc16 = MM256_SET1_M128I(_mm_unpacklo_epi16(sc16_4, sc16_4));
+#else
                 auto scales32 = MM256_SET1_M128I(scales);
+#endif
                 auto signs128 = _mm_and_si128(sas, _mm_set1_epi8(-2)); // 0xfe = -2 as signed. Needed to shutup compiler warning.
                 signs128 = _mm_xor_si128(signs128, _mm_srli_epi16(signs128, 1));
 #ifdef HAVE_FANCY_SIMD
@@ -2053,23 +2100,47 @@ static void mul_mat_iq3_xxs_r4_q8_k(int n, const void * vx, size_t bx, const Dat
                     auto sumi3 = ggml_mm256_dpbusd_epi32(_mm256_setzero_si256(), qx[2], _mm256_sign_epi8(y, s3));
                     auto sumi4 = ggml_mm256_dpbusd_epi32(_mm256_setzero_si256(), qx[3], _mm256_sign_epi8(y, s4));
 #else
-                    auto sumi1 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx[0], _mm256_sign_epi8(y, s1)));
-                    auto sumi2 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx[1], _mm256_sign_epi8(y, s2)));
-                    auto sumi3 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx[2], _mm256_sign_epi8(y, s3)));
-                    auto sumi4 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(qx[3], _mm256_sign_epi8(y, s4)));
+                    const __m256i p0 = _mm256_maddubs_epi16(qx[0], _mm256_sign_epi8(y, s1));
+                    const __m256i p1 = _mm256_maddubs_epi16(qx[1], _mm256_sign_epi8(y, s2));
+                    const __m256i p2 = _mm256_maddubs_epi16(qx[2], _mm256_sign_epi8(y, s3));
+                    const __m256i p3 = _mm256_maddubs_epi16(qx[3], _mm256_sign_epi8(y, s4));
+                    const __m256i s01 = _mm256_add_epi16(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+                    const __m256i s23 = _mm256_add_epi16(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+                    const __m256i sum16 = _mm256_add_epi16(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_madd_epi16(sc16, sum16));
 #endif
+#ifdef HAVE_VNNI256
                     auto s12 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi1, sumi2), _mm256_unpackhi_epi32(sumi1, sumi2)); // 0,1, 0,1, 0,1, 0,1
                     auto s34 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi3, sumi4), _mm256_unpackhi_epi32(sumi3, sumi4)); // 2,3, 2,3, 2,3, 2,3
                     auto sumi = _mm256_add_epi32(_mm256_unpacklo_epi64(s12, s34), _mm256_unpackhi_epi64(s12, s34)); // 0,1,2,3, 0,1,2,3
                     isum[iy] = _mm256_add_epi32(isum[iy], _mm256_mullo_epi32(scales32, sumi));
+#endif
                 }
 #endif
             }
+#if !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+            if constexpr (nrc_y >= 4) {
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(isum[iy]), _mm256_extracti128_si256(isum[iy], 1));
+                    const __m128  a128 = _mm_fmadd_ps(_mm_mul_ps(dl, _mm_set1_ps(q8.scale(iy, ibl))), _mm_cvtepi32_ps(sum4), _mm256_castps256_ps128(acc[iy]));
+                    acc[iy]  = _mm256_castps128_ps256(a128);
+                    isum[iy] = _mm256_setzero_si256();
+                }
+            } else
+#endif
             for (int iy = 0; iy < nrc_y; ++iy) {
                 acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d4, _mm256_set1_ps(q8.scale(iy, ibl))), _mm256_cvtepi32_ps(isum[iy]), acc[iy]);
                 isum[iy] = _mm256_setzero_si256();
             }
         }
+#if !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+        if constexpr (nrc_y >= 4) {
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                info.store(ix, iy, _mm256_castps256_ps128(acc[iy]));
+                acc[iy] = _mm256_setzero_ps();
+            }
+        } else
+#endif
         for (int iy = 0; iy < nrc_y; ++iy) {
             auto sum = _mm_add_ps(_mm256_castps256_ps128(acc[iy]), _mm256_extractf128_ps(acc[iy], 1));
             info.store(ix, iy, sum);
@@ -3660,21 +3731,21 @@ static inline void transpose4x4_epi32_lanes(
     c3 = _mm256_unpackhi_epi64(t1, t3);
 }
 
-template <int W>
+template <int W, bool single_maddwd>
 static inline void iq2_iq3_r4_dot_wave_avx2(
         int iy0, int ibl,
         const block_q8_K * const * y_rows,
         const __m256i qx_blk[8][4],
         const __m256i sg_blk[8][4],
         const __m256i sc_blk[8],
-        __m128 dl, float * acc_buf, bool pp_q7) {
+        __m128 dl, float * acc_buf) {
     __m256i isum[W];
     const __m256i * y_ptr[W];
     for (int k = 0; k < W; ++k) {
         isum[k]  = _mm256_setzero_si256();
         y_ptr[k] = (const __m256i *)y_rows[iy0 + k][ibl].qs;
     }
-    if (pp_q7) {
+    if constexpr (single_maddwd) {
         for (int ib = 0; ib < 8; ++ib) {
             const __m256i sc = sc_blk[ib];
             for (int k = 0; k < W; ++k) {
@@ -3707,23 +3778,38 @@ static inline void iq2_iq3_r4_dot_wave_avx2(
     }
 }
 
+template <bool single_maddwd>
+static IQK_NOINLINE void iq2_iq3_r4_dot_waves_avx2_t(
+        int nrc_y, int ibl,
+        const block_q8_K * const * y_rows,
+        const __m256i qx_blk[8][4],
+        const __m256i sg_blk[8][4],
+        const __m256i sc_blk[8],
+        __m128 dl, float * acc_buf) {
+    // W=4 fits qx[4] + sg[4] + sc[1] + isum[4] + 3 scratch = 16 YMMs with ZERO register spills!
+    int iy0 = 0;
+    for (; iy0 + 4 <= nrc_y; iy0 += 4) {
+        iq2_iq3_r4_dot_wave_avx2<4, single_maddwd>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf);
+    }
+    switch (nrc_y - iy0) {
+        case 1: iq2_iq3_r4_dot_wave_avx2<1, single_maddwd>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf); break;
+        case 2: iq2_iq3_r4_dot_wave_avx2<2, single_maddwd>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf); break;
+        case 3: iq2_iq3_r4_dot_wave_avx2<3, single_maddwd>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf); break;
+        default: break;
+    }
+}
+
 static inline void iq2_iq3_r4_dot_waves_avx2(
         int nrc_y, int ibl,
         const block_q8_K * const * y_rows,
         const __m256i qx_blk[8][4],
         const __m256i sg_blk[8][4],
         const __m256i sc_blk[8],
-        __m128 dl, float * acc_buf, bool pp_q7) {
-    // W=4 fits qx[4] + sg[4] + sc[1] + isum[4] + 3 scratch = 16 YMMs with ZERO register spills!
-    int iy0 = 0;
-    for (; iy0 + 4 <= nrc_y; iy0 += 4) {
-        iq2_iq3_r4_dot_wave_avx2<4>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf, pp_q7);
-    }
-    switch (nrc_y - iy0) {
-        case 1: iq2_iq3_r4_dot_wave_avx2<1>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf, pp_q7); break;
-        case 2: iq2_iq3_r4_dot_wave_avx2<2>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf, pp_q7); break;
-        case 3: iq2_iq3_r4_dot_wave_avx2<3>(iy0, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf, pp_q7); break;
-        default: break;
+        __m128 dl, float * acc_buf, bool single_maddwd) {
+    if (single_maddwd) {
+        iq2_iq3_r4_dot_waves_avx2_t<true>(nrc_y, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf);
+    } else {
+        iq2_iq3_r4_dot_waves_avx2_t<false>(nrc_y, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf);
     }
 }
 
@@ -3915,12 +4001,11 @@ static void mul_mat_iq3_xxs_r4_q8_k_multi(int n, const void * vx, size_t bx, con
     const block_q8_K * y_rows[k_max_ny];
     for (int iy = 0; iy < nrc_y; ++iy) y_rows[iy] = (const block_q8_K *)info.src1_row(iy);
     const int nbl = n / QK_K;
-    const bool pp_q7 = (iqk_get_pp_q7_active() != 0);
     const __m256i smask = _mm256_set1_epi64x(0x8040201008040201ULL);
     const __m256i sign_shuffle = _mm256_set_epi64x(0x0303030303030303ULL, 0x0202020202020202ULL, 0x0101010101010101ULL, 0x0000000000000000ULL);
     const __m256i m4 = _mm256_set1_epi8(4);
     const __m256i v1_8 = _mm256_set1_epi8(1);
-    const __m128  v025 = _mm_set1_ps(0.25f);
+    const __m128  v050 = _mm_set1_ps(0.50f);
     alignas(16) float acc_buf[4 * k_max_ny];
     alignas(32) __m256i qx_blk[8][4];
     alignas(32) __m256i sg_blk[8][4];
@@ -3930,17 +4015,17 @@ static void mul_mat_iq3_xxs_r4_q8_k_multi(int n, const void * vx, size_t bx, con
         const __m128 vzero_f = _mm_setzero_ps();
         for (int iy = 0; iy < nrc_y; ++iy) _mm_store_ps(acc_buf + 4 * iy, vzero_f);
         for (int ibl = 0; ibl < nbl; ++ibl) {
-            const __m128 dl = _mm_mul_ps(v025, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq3[ibl].d)));
+            const __m128 dl = _mm_mul_ps(v050, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq3[ibl].d)));
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t * qs = iq3[ibl].qs + 32 * ib;
-                const __m256i q0 = _mm256_set_epi32(iq3xxs_grid[qs[ 7]], iq3xxs_grid[qs[ 6]], iq3xxs_grid[qs[ 5]], iq3xxs_grid[qs[ 4]],
-                                                    iq3xxs_grid[qs[ 3]], iq3xxs_grid[qs[ 2]], iq3xxs_grid[qs[ 1]], iq3xxs_grid[qs[ 0]]);
-                const __m256i q1 = _mm256_set_epi32(iq3xxs_grid[qs[15]], iq3xxs_grid[qs[14]], iq3xxs_grid[qs[13]], iq3xxs_grid[qs[12]],
-                                                    iq3xxs_grid[qs[11]], iq3xxs_grid[qs[10]], iq3xxs_grid[qs[ 9]], iq3xxs_grid[qs[ 8]]);
-                const __m256i q2 = _mm256_set_epi32(iq3xxs_grid[qs[23]], iq3xxs_grid[qs[22]], iq3xxs_grid[qs[21]], iq3xxs_grid[qs[20]],
-                                                    iq3xxs_grid[qs[19]], iq3xxs_grid[qs[18]], iq3xxs_grid[qs[17]], iq3xxs_grid[qs[16]]);
-                const __m256i q3 = _mm256_set_epi32(iq3xxs_grid[qs[31]], iq3xxs_grid[qs[30]], iq3xxs_grid[qs[29]], iq3xxs_grid[qs[28]],
-                                                    iq3xxs_grid[qs[27]], iq3xxs_grid[qs[26]], iq3xxs_grid[qs[25]], iq3xxs_grid[qs[24]]);
+                const __m256i q0 = _mm256_set_epi32(iq3xxs_grid_half[qs[ 7]], iq3xxs_grid_half[qs[ 6]], iq3xxs_grid_half[qs[ 5]], iq3xxs_grid_half[qs[ 4]],
+                                                    iq3xxs_grid_half[qs[ 3]], iq3xxs_grid_half[qs[ 2]], iq3xxs_grid_half[qs[ 1]], iq3xxs_grid_half[qs[ 0]]);
+                const __m256i q1 = _mm256_set_epi32(iq3xxs_grid_half[qs[15]], iq3xxs_grid_half[qs[14]], iq3xxs_grid_half[qs[13]], iq3xxs_grid_half[qs[12]],
+                                                    iq3xxs_grid_half[qs[11]], iq3xxs_grid_half[qs[10]], iq3xxs_grid_half[qs[ 9]], iq3xxs_grid_half[qs[ 8]]);
+                const __m256i q2 = _mm256_set_epi32(iq3xxs_grid_half[qs[23]], iq3xxs_grid_half[qs[22]], iq3xxs_grid_half[qs[21]], iq3xxs_grid_half[qs[20]],
+                                                    iq3xxs_grid_half[qs[19]], iq3xxs_grid_half[qs[18]], iq3xxs_grid_half[qs[17]], iq3xxs_grid_half[qs[16]]);
+                const __m256i q3 = _mm256_set_epi32(iq3xxs_grid_half[qs[31]], iq3xxs_grid_half[qs[30]], iq3xxs_grid_half[qs[29]], iq3xxs_grid_half[qs[28]],
+                                                    iq3xxs_grid_half[qs[27]], iq3xxs_grid_half[qs[26]], iq3xxs_grid_half[qs[25]], iq3xxs_grid_half[qs[24]]);
                 const __m128i sas = _mm_loadu_si128((const __m128i *)iq3[ibl].sas + ib);
                 __m128i scales = _mm_and_si128(sas, _mm_set1_epi8(1));
                 scales = _mm_maddubs_epi16(scales, _mm_set1_epi32(0x10080402));
@@ -3961,7 +4046,7 @@ static void mul_mat_iq3_xxs_r4_q8_k_multi(int n, const void * vx, size_t bx, con
                 transpose4x4_epi32_lanes(q0, q1, q2, q3, qx_blk[ib][0], qx_blk[ib][1], qx_blk[ib][2], qx_blk[ib][3]);
                 transpose4x4_epi32_lanes(s0, s1, s2, s3, sg_blk[ib][0], sg_blk[ib][1], sg_blk[ib][2], sg_blk[ib][3]);
             }
-            iq2_iq3_r4_dot_waves_avx2(nrc_y, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf, pp_q7);
+            iq2_iq3_r4_dot_waves_avx2_t<true>(nrc_y, ibl, y_rows, qx_blk, sg_blk, sc_blk, dl, acc_buf);
         }
         for (int iy = 0; iy < nrc_y; ++iy) {
             info.store(ix, iy, _mm_load_ps(acc_buf + 4 * iy));

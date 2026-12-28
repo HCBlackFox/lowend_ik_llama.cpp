@@ -1454,8 +1454,12 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_IQ3_S_R4:
 #if defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
             if (typeA == GGML_TYPE_IQ2_XXS_R4 || typeA == GGML_TYPE_IQ2_XS_R4 ||
-                typeA == GGML_TYPE_IQ2_S_R4   || typeA == GGML_TYPE_IQ3_XXS_R4) {
+                typeA == GGML_TYPE_IQ2_S_R4) {
                 mm.func_multi_min_y = 4;
+            } else if (typeA == GGML_TYPE_IQ3_XXS_R4) {
+                // With halved-grid single-vpmaddwd, mul_mat_iq3_xxs_r4_q8_k<4..8> avoids transpose + 2.3 KB stack traffic
+                // and beats mul_mat_iq3_xxs_r4_q8_k_multi up through m=8; crossover is at m=9.
+                mm.func_multi_min_y = 9;
             }
 #endif
             return iqk_set_kernels_iquants(ne00, typeA, typeB, mm.funcs, mm.func16, &mm.func_multi);

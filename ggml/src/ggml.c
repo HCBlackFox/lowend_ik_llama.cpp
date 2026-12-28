@@ -3260,6 +3260,12 @@ struct ggml_context {
     struct ggml_scratch scratch_save;
 };
 
+struct ggml_moe_sp_task {
+    int16_t exp;
+    int16_t off;
+    int16_t len;
+};
+
 struct ggml_compute_state_shared {
     const struct ggml_cgraph * cgraph;
     const struct ggml_cplan * cplan;
@@ -3289,6 +3295,10 @@ struct ggml_compute_state_shared {
 
     // Per-node cache-line padded dynamic chunk counters (64-slot ring, race-free across fused MUL_MAT and barrier-free MoE)
     struct { atomic_int v; char pad[64 - sizeof(atomic_int)]; } mm_chunk[64];
+
+    // Shared single-pass MoE LPT task schedule built once on ith == 0 when DIO is inactive
+    int moe_sp_n_tasks;
+    struct ggml_moe_sp_task moe_sp_tasks[2048];
 };
 
 static inline atomic_int * ggml_numa_chunk_counter(struct ggml_compute_state_shared * shared, int node) {
@@ -21142,11 +21152,6 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 }
 
 #if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
-struct ggml_moe_sp_task {
-    int16_t exp;
-    int16_t off;
-    int16_t len;
-};
 
 static inline int ggml_pp_moe_single_pass_mode(void) {
     static int g_val = -1;
@@ -21337,46 +21342,55 @@ static bool ggml_compute_forward_moe_single_pass(
                     (int) n_as, nt, matrix_row_counts, tile_max, nth, ggml_moe_lpt_enabled() != 0,
                     borrow ? ug->data : NULL, borrow ? ggml_nbytes(ug) : 0);
         }
+        const struct ggml_moe_dio_task * dio_tasks_0 = NULL;
+        int dio_n_tasks_0 = 0;
+        const bool has_dio = ggml_moe_dio_enabled() &&
+                ggml_moe_dio_get_layer(params->shared, &dio_tasks_0, &dio_n_tasks_0) != NULL;
+        if (!has_dio) {
+            struct ggml_moe_sp_task * sp_tasks_0 = params->shared->moe_sp_tasks;
+            int n_tasks_0 = 0;
+            for (int a = 0; a < (int) n_as; ++a) {
+                const int cnt = (int) matrix_row_counts[a];
+                if (cnt <= 0) continue;
+                const int n_ch = (cnt + tile_max - 1) / tile_max;
+                int off = 0;
+                for (int c = 0; c < n_ch; ++c) {
+                    const int len = cnt / n_ch + (c < (cnt % n_ch) ? 1 : 0);
+                    sp_tasks_0[n_tasks_0].exp = (int16_t) a;
+                    sp_tasks_0[n_tasks_0].off = (int16_t) off;
+                    sp_tasks_0[n_tasks_0].len = (int16_t) len;
+                    ++n_tasks_0;
+                    off += len;
+                }
+            }
+            if (ggml_moe_lpt_enabled()) {
+                for (int idx = 1; idx < n_tasks_0; ++idx) {
+                    struct ggml_moe_sp_task key = sp_tasks_0[idx];
+                    int j = idx - 1;
+                    while (j >= 0 && (sp_tasks_0[j].len < key.len ||
+                                      (sp_tasks_0[j].len == key.len && key.len <= 2 && sp_tasks_0[j].exp < key.exp))) {
+                        sp_tasks_0[j + 1] = sp_tasks_0[j];
+                        --j;
+                    }
+                    sp_tasks_0[j + 1] = key;
+                }
+            }
+            params->shared->moe_sp_n_tasks = n_tasks_0;
+        }
         atomic_store(&params->shared->current_chunk, nth);
     }
 
     ggml_barrier(params->shared);
 
-    // 4) Build identical deterministic LPT token-chunk task list in L1D (bounded <= 2048 tasks),
-    //    or reuse the resident-first + Direct-I/O cold-streaming schedule prepared by ith == 0.
+    // 4) Reuse the deterministic LPT token-chunk task list or DIO schedule prepared once by ith == 0.
     const struct ggml_moe_dio_task * dio_tasks = NULL;
     int n_tasks = 0;
     struct ggml_moe_dio_session * dio_sess = ggml_moe_dio_enabled() ?
             ggml_moe_dio_get_layer(params->shared, &dio_tasks, &n_tasks) : NULL;
 
-    struct ggml_moe_sp_task sp_tasks[2048];
+    const struct ggml_moe_sp_task * sp_tasks = params->shared->moe_sp_tasks;
     if (!dio_sess) {
-        for (int a = 0; a < (int) n_as; ++a) {
-            const int cnt = (int) matrix_row_counts[a];
-            if (cnt <= 0) continue;
-            const int n_ch = (cnt + tile_max - 1) / tile_max;
-            int off = 0;
-            for (int c = 0; c < n_ch; ++c) {
-                const int len = cnt / n_ch + (c < (cnt % n_ch) ? 1 : 0);
-                sp_tasks[n_tasks].exp = (int16_t) a;
-                sp_tasks[n_tasks].off = (int16_t) off;
-                sp_tasks[n_tasks].len = (int16_t) len;
-                ++n_tasks;
-                off += len;
-            }
-        }
-        if (ggml_moe_lpt_enabled()) {
-            for (int idx = 1; idx < n_tasks; ++idx) {
-                struct ggml_moe_sp_task key = sp_tasks[idx];
-                int j = idx - 1;
-                while (j >= 0 && (sp_tasks[j].len < key.len ||
-                                  (sp_tasks[j].len == key.len && key.len <= 2 && sp_tasks[j].exp < key.exp))) {
-                    sp_tasks[j + 1] = sp_tasks[j];
-                    --j;
-                }
-                sp_tasks[j + 1] = key;
-            }
-        }
+        n_tasks = params->shared->moe_sp_n_tasks;
     }
 
     // 5) Strictly bounded per-thread 64B-aligned L2 scratch (max 128 tokens x 1024 f32 + Q8)

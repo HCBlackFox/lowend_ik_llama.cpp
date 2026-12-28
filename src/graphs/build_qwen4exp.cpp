@@ -388,16 +388,20 @@ static ggml_tensor * qwen4exp_ple(
         int32_t             n_tokens,
         int                 il,
         const llm_build_cb & cb,
-        ggml_tensor       * per_step_ple) {
+        ggml_tensor       * per_step_ple,
+        ggml_tensor       * shared_ple_emb = nullptr) {
     const int32_t hc      = hparams.dsv4_hc_mult;
     const int32_t hc_dim  = hc * n_embd;
     const int32_t n_heads = hparams.ple_n_heads;
 
     // get_rows lays the head dimension out slowest, which is the flatten order the
-    // projections expect
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.tok_embd_per_layer, rows);
-    cb(emb, "ple_emb", il);
-    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+    // projections expect; reuse the hoisted graph-wide gather when provided.
+    ggml_tensor * emb = shared_ple_emb;
+    if (!emb) {
+        emb = ggml_get_rows(ctx0, model.tok_embd_per_layer, rows);
+        cb(emb, "ple_emb", il);
+        emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+    }
     cb(emb, "ple_embd", il);
 
     ggml_tensor * key   = llm_build_context::llm_build_lora_mm(lctx, ctx0, model.layers[il].ple_key,   emb);
@@ -924,6 +928,20 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         ple_reset_pos[i] = batch.pos[i] == 0;
     }
 
+    // Hoist the model-wide PLE embedding gather once across all PLE layers in this graph
+    ggml_tensor * shared_ple_emb = nullptr;
+    if (!is_mtp && lctx.inp_ple_rows != nullptr && model.tok_embd_per_layer != nullptr) {
+        bool any_ple = false;
+        for (int il = n_layer_begin; il < n_layer_end; ++il) {
+            if (hparams.is_ple(il)) { any_ple = true; break; }
+        }
+        if (any_ple) {
+            ggml_tensor * raw_ple = ggml_get_rows(ctx0, model.tok_embd_per_layer, lctx.inp_ple_rows);
+            cb(raw_ple, "ple_emb", -1);
+            shared_ple_emb = ggml_reshape_2d(ctx0, raw_ple, hparams.ple_head_dim * hparams.ple_n_heads, n_tokens);
+        }
+    }
+
     for (int il = n_layer_begin; il < n_layer_end; ++il) {
         ggml_tensor * inject = nullptr;
 
@@ -937,7 +955,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         if (hparams.is_ple(il)) {
             res_hc = qwen4exp_ple(*this, ctx0, gf, lctx, model, hparams, *delta_opt, res_hc, lctx.inp_ple_rows,
-                    kv_self.s_l[il], ple_reset_state, ple_reset_pos, n_embd, n_tokens, il, cb, per_step_ple);
+                    kv_self.s_l[il], ple_reset_state, ple_reset_pos, n_embd, n_tokens, il, cb, per_step_ple, shared_ple_emb);
         }
 
         ggml_tensor * cur = qwen4exp_hc_mix(ctx0, lctx, gf, hparams, res_hc,
