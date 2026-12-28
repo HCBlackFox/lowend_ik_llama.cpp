@@ -1,0 +1,287 @@
+param(
+    [string]$ModelPath = "",
+    [string]$ExePath = "",
+    [int]$Threads = 8,
+    [int]$Ctx = 32768,
+    [int]$Port = 8080,
+    [string]$ReasoningEffort = "",
+    [string]$LockRAM = "0",
+    [switch]$NoTrimRAM,
+    [switch]$NoDio,
+    [switch]$NoWebUI,
+    [switch]$RandomMmap,
+    [switch]$OriginalModel,
+    [switch]$Lossless,
+    [switch]$FullVocab,
+    [switch]$FullMtpVocab,
+    [switch]$ExFold,
+    [switch]$Fast,
+    [switch]$Fast48k,
+    [switch]$DynMtp,
+    [switch]$NoPromptCache,
+    [Alias("h","?")]
+    [switch]$Help
+)
+
+if ($Help) {
+    Write-Host @"
+Usage: .\lowend\run_laptop.ps1 [options]
+
+Laptop launcher for Qwen4-35B-A3B (16 GB RAM, AMD Ryzen 7 5700U / Zen 2 / NVMe, local v3 + HC Package 1 + DIO v3).
+
+Modes:
+  (default)                Lossless local v3 + HC Package 1 + DIO v3 + 3-lever MTP + AVX2 SIMD argmax.
+  -ExFold                  ExFold unified MoE expert folding (P_PP=4, P_TG=6, D_TG=18 via calibrated
+                           lowend\calibration\qwen4_exfold.bin).
+  -Fast                    ExFold (P_PP=3) + lenient MTP accept (p=0.50).
+  -Lossless                100% lossless: original GGUF, full 248k target vocab, FP32 DeltaNet ckpt.
+  -FullVocab               Full 248k target vocab + 64k/12k-Cyrillic MTP vocab.
+  -FullMtpVocab            Full 248k MTP draft vocab.
+  -Fast48k                 48k target vocab shortlist.
+  -DynMtp                  Dynamic MTP n_max=5 (base 3, p=0.90).
+
+Options:
+  -Help, -h, -?            Show this help message and exit.
+  -ModelPath <path>        Path to GGUF shard 1 (prefer Expert-Pack GGUF on 16 GB laptops).
+  -ExePath <path>          Override llama-server.exe path.
+  -Threads <int>           CPU threads for generation & prompt processing (default: $Threads).
+  -Ctx <int>               Context size in tokens (default: $Ctx).
+  -Port <int>              HTTP server port on 127.0.0.1 (default: $Port).
+  -ReasoningEffort <str>   Pass --reasoning-effort (e.g. low, medium, high).
+  -LockRAM <str>           Tiered Zipfian VirtualLock MiB, e.g. auto, 6000, 8500 (default: 0).
+  -NoDio                   Disable Direct I/O v3 streaming (use standard mmap).
+  -NoTrimRAM               Skip lowend\trim_ram.ps1 before loading.
+  -NoWebUI                 Disable Web UI (--webui none).
+  -RandomMmap              Set GGML_WIN_MMAP_RANDOM=1.
+  -NoPromptCache           Disable context checkpoints (--ctx-checkpoints 0).
+"@
+    exit 0
+}
+
+$ErrorActionPreference = "Stop"
+$LowendDir = $PSScriptRoot
+$RepoRoot  = Split-Path -Parent $LowendDir
+
+if ($ExePath -eq "") {
+    foreach ($cand in @(
+        (Join-Path $RepoRoot "build_znver2_pgo\bin\llama-server.exe"),
+        (Join-Path $RepoRoot "build_pgo\bin\llama-server.exe"),
+        (Join-Path $RepoRoot "build\bin\llama-server.exe")
+    )) {
+        if (Test-Path $cand) { $ExePath = $cand; break }
+    }
+}
+if ($ExePath -eq "" -or -not (Test-Path $ExePath)) {
+    Write-Error "llama-server.exe not found. Build first with .\lowend\build_pgo.ps1 -Arch znver2 or pass -ExePath."
+    exit 1
+}
+$BinDir = Split-Path -Parent $ExePath
+
+if ($Lossless) {
+    $OriginalModel = $true
+    $FullVocab     = $true
+}
+
+if ($ModelPath -eq "") {
+    $EPackPathA = "D:\Downloads\Edge\qwen4_epack\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-REPACKED-00001-of-00002.gguf"
+    $OptPathA   = "D:\Downloads\Edge\qwen4_lever2\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-REPACKED-00001-of-00002.gguf"
+    $OrigPathA  = "D:\Downloads\Edge\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-REPACKED-00001-of-00002.gguf"
+    if (-not $OriginalModel -and (Test-Path $EPackPathA)) {
+        $ModelPath = $EPackPathA
+    } elseif (-not $OriginalModel -and (Test-Path $OptPathA)) {
+        $ModelPath = $OptPathA
+    } elseif (Test-Path $OrigPathA) {
+        $ModelPath = $OrigPathA
+    }
+}
+if ($ModelPath -eq "" -or -not (Test-Path $ModelPath)) {
+    Write-Error "Model file not found: $ModelPath`nPass -ModelPath `"<path-to-gguf>`""
+    exit 1
+}
+
+if (-not $NoTrimRAM) {
+    $trimScript = Join-Path $LowendDir "trim_ram.ps1"
+    if (Test-Path $trimScript) { & $trimScript }
+}
+
+# Tuned 16 GB Laptop config (AMD Ryzen 7 5700U / Zen 2 / NVMe):
+$env:GGML_PP_HC_PAIR = "1"
+$env:GGML_PP_HC_PAIR_ALLOC = "1"
+$env:GGML_PP_HC_NORM_Q = "1"
+$env:GGML_PP_HC_UP_FUSE = "1"
+$env:GGML_PP_Q8_R8_OPT = "1"
+$env:GGML_PP_MOE_DIO = if ($NoDio) { "0" } else { "1" }
+$env:GGML_PP_SIMD_ARGMAX = "1"
+$env:GGML_WIN_EXP_LP_MIB = "0"
+$env:GGML_RTR_DENSE_ONLY = "1"
+$env:GGML_WIN_MOE_PREFETCH = "0"
+$env:GGML_WIN_PLE_PREFETCH = "2"
+$env:GGML_KQUANT_DIRECT_PP = "1"
+$env:GGML_PP_Q7_ACT = "0"
+$env:GGML_PP_SHARE_Q = "1"
+$env:GGML_DN_WY = "1"
+$env:GGML_PP_WY_PAIR = "1"
+$env:GGML_PP_K45 = "7"
+$env:GGML_PP_FA_TAIL = "1"
+$env:GGML_PP_EH_2D = "1"
+$env:GGML_PP_MOE_SINGLE_PASS = "1"
+$env:GGML_MOE_SP_TILE = "128"
+$env:GGML_QWEN4_FUSE = "1"
+$env:GGML_HC_PAD_R8 = "1"
+$env:GGML_SSM_CONV_OPT = "0"
+$env:GGML_LOCAL_Q_ROWS = "4"
+$env:GGML_WIN_SPIN_BARRIER = "8192"
+$env:GGML_DN_OPT = "1"
+$env:GGML_DN_NT_STREAM = "1"
+$env:GGML_DN_SAVED_BF16 = "0"
+$env:GGML_DN_DELTALOG = "24"
+$env:GGML_MOE_CPE = "2"
+$env:GGML_MOE_LOCAL_Q = "1"
+$env:GGML_MOE_LPT = "1"
+$env:GGML_MOE_TAIL_SPLIT = "0"
+$env:GGML_IQK_DYN_CHUNK = "256"
+$env:GGML_IQK_PP_DYN_TILE = "1"
+$env:GGML_DN_DYN_HEAD = "1"
+$env:GGML_MOE_SPEC_BUDGET = "0"
+$env:GGML_SPEC_EVICT = "0"
+$env:GGML_MTP_EXPS_TYPE = ""
+$env:GGML_MTP_EXPERT_USED = "0"
+$env:GGML_WIN_PREWARM_HOT = "0"
+$env:GGML_WIN_MLOCK_EXP_TIERS = "1"
+
+$ExFoldTable = Join-Path $LowendDir "calibration\qwen4_exfold.bin"
+if (-not (Test-Path $ExFoldTable)) { $ExFoldTable = Join-Path $RepoRoot "qwen4_exfold.bin" }
+$UseExFold = (($ExFold -or $Fast) -and -not $Lossless -and (Test-Path $ExFoldTable))
+if ($UseExFold) {
+    $env:GGML_EXFOLD_PATH       = $ExFoldTable
+    $env:GGML_EXFOLD_P_PP       = if ($Fast) { "3" } else { "4" }
+    $env:GGML_EXFOLD_P_TG       = "6"
+    $env:GGML_EXFOLD_D_PP       = "0"
+    $env:GGML_EXFOLD_D_TG       = "18"
+    $env:GGML_EXFOLD_PP_PROTECT = "0"
+    $env:GGML_EXFOLD_EXACT_T0   = "1"
+    $env:GGML_EXFOLD_D_REMAP    = "1"
+    $env:GGML_EXFOLD_RENORM     = "0"
+    $env:GGML_EXFOLD_MAX_LOSS   = "0.99"
+    $env:GGML_EXFOLD_DROP_ONLY  = "0"
+    $env:GGML_EXFOLD_STATS      = "0"
+    $env:GGML_WIN_SPIN_BARRIER  = "2048"
+    $env:GGML_PP_Q7_ACT         = "1"
+    Write-Host ("ExFold enabled (P_PP={0}, P_TG=6, D_TG=18, Spin=2048, PP_Q7=1, table={1})" -f $env:GGML_EXFOLD_P_PP, $ExFoldTable) -ForegroundColor Cyan
+} else {
+    Remove-Item Env:GGML_EXFOLD_PATH -ErrorAction SilentlyContinue
+}
+
+if ($Fast) {
+    $env:GGML_MTP_DYN_BASE = "0"
+    $env:GGML_MTP_DYN_P = "0.92"
+    $env:GGML_SPEC_LENIENT_P = "0.50"
+    $env:GGML_PP_SER_K = if ($UseExFold) { "0" } else { "4" }
+    $env:GGML_MTP_PROB = "0"
+    $env:GGML_MTP_SURVIVAL = "0"
+    $SpecArg = "mtp:n_max=5,p_min=0.55"
+} elseif ($DynMtp) {
+    $env:GGML_MTP_DYN_BASE = "3"
+    $env:GGML_MTP_DYN_P = "0.90"
+    $env:GGML_SPEC_LENIENT_P = "0"
+    $env:GGML_PP_SER_K = "0"
+    $env:GGML_MTP_PROB = "1"
+    $env:GGML_MTP_PROB_PMIN_SCALE = "1.00"
+    $env:GGML_MTP_PROB_TEMP_SCALE = "0.85"
+    $env:GGML_MTP_SURVIVAL = "1"
+    $env:GGML_MTP_SURV_FLOOR = if ($UseExFold) { "0.15" } else { "0.38" }
+    $SpecArg = "mtp:n_max=5,p_min=0.70"
+} else {
+    $env:GGML_MTP_DYN_BASE = "0"
+    $env:GGML_MTP_DYN_P = "0.92"
+    $env:GGML_SPEC_LENIENT_P = "0"
+    $env:GGML_PP_SER_K = "0"
+    $env:GGML_MTP_PROB = "1"
+    $env:GGML_MTP_PROB_PMIN_SCALE = "1.00"
+    $env:GGML_MTP_PROB_TEMP_SCALE = "0.85"
+    $env:GGML_MTP_SURVIVAL = "1"
+    $env:GGML_MTP_SURV_FLOOR = if ($UseExFold) { "0.15" } else { "0.38" }
+    $SpecArg = "mtp:n_max=5,p_min=0.70"
+}
+
+if ($FullVocab) {
+    $env:GGML_TARGET_VOCAB_LIMIT = "0"
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"; $env:GGML_MTP_VOCAB_CYR = "0"; $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "65536"; $env:GGML_MTP_VOCAB_CYR = "12288"
+        $env:GGML_MTP_DYN_D2T = "1"; $env:GGML_MTP_D2T_V0 = "65536"; $env:GGML_MTP_D2T_V1 = "16384"
+    }
+} else {
+    $env:GGML_TARGET_VOCAB_LIMIT = if ($Fast48k) { "49152" } else { "65536" }
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"; $env:GGML_MTP_VOCAB_CYR = "0"; $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "65536"; $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "1"; $env:GGML_MTP_D2T_V0 = "65536"; $env:GGML_MTP_D2T_V1 = "16384"
+    }
+}
+
+$env:KMP_BLOCKTIME = "20"
+$env:OMP_PROC_BIND = "close"
+$env:OMP_PLACES = "cores"
+Remove-Item Env:OMP_WAIT_POLICY -ErrorAction SilentlyContinue
+
+if ($RandomMmap) { $env:GGML_WIN_MMAP_RANDOM = "1" } else { Remove-Item Env:GGML_WIN_MMAP_RANDOM -ErrorAction SilentlyContinue }
+if ($LockRAM -ne "" -and $LockRAM -ne "0") {
+    $env:GGML_WIN_MLOCK_MIB = $LockRAM
+    Write-Host "Tiered Zipfian RAM lock enabled (GGML_WIN_MLOCK_MIB=$LockRAM)" -ForegroundColor Cyan
+} else { Remove-Item Env:GGML_WIN_MLOCK_MIB -ErrorAction SilentlyContinue }
+
+$UseLargeUb = (-not $Fast -and -not $UseExFold)
+$BatchArg  = if ($UseLargeUb) { "512" } else { "256" }
+$UbatchArg = if ($UseLargeUb) { "512" } else { "128" }
+
+$ikArgs = @(
+    "-m", "`"$ModelPath`""
+    "--host", "127.0.0.1"
+    "--port", "$Port"
+    "--jinja"
+    "-ngl", "0"
+    "-t", "$Threads"
+    "-tb", "$Threads"
+    "-td", "6"
+    "-tbd", "$Threads"
+    "-rtr"
+    "-mqkv"
+    "-dple"
+    "-c", "$Ctx"
+    "-np", "1"
+    "--cache-ram", "0"
+    "-fa", "on"
+    "-ctk", "q8_KV"
+    "-ctv", "q8_0"
+    "-ictk", "q8_0"
+    "-b", "$BatchArg"
+    "-ub", "$UbatchArg"
+    "-wgt", "8"
+    "-amb", "128"
+    "--threads-http", "2"
+    "--spec-type", $SpecArg
+    "--spec-ckpt-mode", "per-step"
+    "-mtprot", "iq3_k_r4"
+    "--temp", "1.0"
+    "--top-p", "0.95"
+    "--top-k", "20"
+    "--min-p", "0.0"
+)
+if ($NoPromptCache) {
+    $ikArgs += @("--ctx-checkpoints", "0")
+} else {
+    $ckptDir = Join-Path $env:TEMP "qwen4_ctx_ckpts"
+    New-Item -ItemType Directory -Force -Path $ckptDir | Out-Null
+    $ikArgs += @("--ctx-checkpoints", "16", "--ctx-checkpoints-interval", "256", "--ctx-ckpt-live-n", "1", "--ctx-ckpt-spill-dir", "`"$ckptDir`"")
+}
+if ($Fast -and -not $UseExFold) { $ikArgs += @("-ser", "5,0.40") }
+if ($ReasoningEffort -ne "") { $ikArgs += @("--reasoning-effort", $ReasoningEffort) }
+if ($NoWebUI) { $ikArgs += @("--webui", "none") }
+
+Write-Host "Starting Laptop server ($ExePath, -t $Threads, -c $Ctx, DIO=$($env:GGML_PP_MOE_DIO)) ..."
+$p = Start-Process -FilePath $ExePath -WorkingDirectory $BinDir -ArgumentList $ikArgs -NoNewWindow -PassThru
+try { $p.PriorityClass = 'High' } catch {}
+$p.WaitForExit()

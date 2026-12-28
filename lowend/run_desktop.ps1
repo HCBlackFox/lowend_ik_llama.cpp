@@ -1,0 +1,276 @@
+param(
+    [Alias("h")]
+    [switch]$Help,
+    [string]$ModelPath = "",
+    [string]$ExePath = "",
+    [int]$Threads = 7,
+    [int]$BatchThreads = 7,
+    [int]$DraftThreads = 6,
+    [int]$Ctx = 65536,
+    [int]$Port = 8080,
+    [string]$ReasoningEffort = "",
+    [switch]$NoWebUI,
+    [switch]$OriginalModel,
+    [switch]$Lossless,
+    [switch]$FullVocab,
+    [switch]$FullMtpVocab,
+    [switch]$ExFold,
+    [switch]$Fast,
+    [switch]$Fast48k,
+    [switch]$DynMtp,
+    [switch]$NoPromptCache
+)
+
+if ($Help) {
+    Write-Host @"
+Usage: .\lowend\run_desktop.ps1 [options]
+
+Desktop launcher for Qwen4-35B-A3B (32 GB RAM, Intel Coffee Lake / AVX2, Clang ThinLTO + PGO, 2 MiB Large Pages).
+
+Modes:
+  (default)             Lossless desktop profile (HC Package 1 + PP stack + MTP Dynamic-d2t/Prob +
+                        AVX2 SIMD argmax + DeltaLog24 + async PLE prefetch, DIO=0, MTP_SURVIVAL=0).
+  -FullVocab            Full 248k target vocab + 64k/12k-Cyrillic MTP vocab (multilingual / Ukrainian).
+  -Lossless             100% bit-exact original GGUF, full 248k vocab, FP32 DeltaNet checkpoints.
+  -ExFold               ExFold unified MoE expert folding (P_PP=4, P_TG=6, D_TG=18 via calibrated
+                        lowend\calibration\qwen4_exfold.bin: +18-33% PP, Math/Code/Ukrainian preserved).
+  -Fast                 ExFold + lenient MTP accept (p=0.50, replaces destructive -ser).
+  -Fast48k              Shrink target vocab shortlist from 64k to 48k (ignored if -FullVocab).
+  -DynMtp               Dynamic MTP drafting (mtp:n_max=5,p_min=0.70, dyn_base=3, dyn_p=0.90).
+
+Options:
+  -Help, -h             Show this help message and exit.
+  -ModelPath <path>     Path to GGUF shard 1.
+  -ExePath <path>       Override llama-server.exe path.
+  -OriginalModel        Use untouched original GGUF instead of optimized repacked GGUF.
+  -FullMtpVocab         Disable MTP draft vocab shortlist (use full 248k MTP vocab).
+  -Threads <int>        Main TG compute threads (default: $Threads).
+  -BatchThreads <int>   PP batch compute threads (default: $BatchThreads).
+  -DraftThreads <int>   MTP draft threads (default: $DraftThreads).
+  -Ctx <int>            Context window size in tokens (default: $Ctx).
+  -Port <int>           HTTP server port on 127.0.0.1 (default: $Port).
+  -ReasoningEffort <s>  Pass --reasoning-effort (e.g. low, medium, high).
+  -NoPromptCache        Disable multi-turn disk-spilled context checkpoints (--ctx-checkpoints 0).
+  -NoWebUI              Disable the built-in web UI (--webui none).
+"@
+    exit 0
+}
+
+$ErrorActionPreference = "Stop"
+$LowendDir = $PSScriptRoot
+$RepoRoot  = Split-Path -Parent $LowendDir
+
+if ($ExePath -eq "") {
+    foreach ($cand in @(
+        (Join-Path $RepoRoot "build_cfl_pgo\bin\llama-server.exe"),
+        (Join-Path $RepoRoot "build_pgo\bin\llama-server.exe"),
+        (Join-Path $RepoRoot "build\bin\llama-server.exe")
+    )) {
+        if (Test-Path $cand) { $ExePath = $cand; break }
+    }
+}
+if ($ExePath -eq "" -or -not (Test-Path $ExePath)) {
+    Write-Error "llama-server.exe not found. Build first with .\lowend\build_pgo.ps1 or pass -ExePath."
+    exit 1
+}
+$BinDir = Split-Path -Parent $ExePath
+
+if ($Lossless) {
+    $OriginalModel = $true
+    $FullVocab     = $true
+}
+
+if ($ModelPath -eq "") {
+    $OrigModelPath = "C:\Users\Nikita\colibri-models\qwen4-35b-iq3\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    $OptModelPath  = "C:\Users\Nikita\colibri-models\qwen4-35b-opt\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-REPACKED-00001-of-00002.gguf"
+    if (-not $OriginalModel -and (Test-Path $OptModelPath)) {
+        $ModelPath = $OptModelPath
+    } elseif (Test-Path $OrigModelPath) {
+        $ModelPath = $OrigModelPath
+    }
+}
+if ($ModelPath -eq "" -or -not (Test-Path $ModelPath)) {
+    Write-Error "Model file not found: $ModelPath`nPass -ModelPath `"<path-to-gguf>`""
+    exit 1
+}
+
+# Verified Desktop config (Intel Core i7-9700KF 8C/8T, 32 GB DDR4, SSD, 2 MiB Large Pages):
+$env:GGML_WIN_EXP_LP_MIB = "5000"
+$env:GGML_RTR_DENSE_ONLY = "0"
+$env:GGML_WIN_MOE_PREFETCH = "0"
+$env:GGML_WIN_PLE_PREFETCH = "2"
+$env:GGML_KQUANT_DIRECT_PP = "1"
+$env:GGML_QWEN4_FUSE = "1"
+$env:GGML_HC_PAD_R8 = "1"
+$env:GGML_SSM_CONV_OPT = "0"
+$env:GGML_LOCAL_Q_ROWS = "4"
+$env:GGML_WIN_SPIN_BARRIER = "0"
+$env:GGML_DN_OPT = "1"
+$env:GGML_DN_NT_STREAM = "1"
+$env:GGML_DN_SAVED_BF16 = "0"
+$env:GGML_DN_DELTALOG = "24"
+$env:GGML_DN_WY = "1"
+$env:GGML_PP_WY_PAIR = "1"
+$env:GGML_PP_HC_PAIR = "1"
+$env:GGML_PP_HC_PAIR_ALLOC = "1"
+$env:GGML_PP_HC_NORM_Q = "1"
+$env:GGML_PP_HC_UP_FUSE = "1"
+$env:GGML_PP_Q8_R8_OPT = "1"
+$env:GGML_PP_SHARE_Q = "1"
+$env:GGML_PP_MOE_SINGLE_PASS = "1"
+$env:GGML_MOE_SP_TILE = "128"
+$env:GGML_PP_K45 = "7"
+$env:GGML_PP_EH_2D = "1"
+$env:GGML_PP_FA_TAIL = "1"
+$env:GGML_PP_SIMD_ARGMAX = "1"
+$env:GGML_PP_MOE_DIO = "0"
+$env:GGML_PP_Q7_ACT = "0"
+$env:GGML_MOE_CPE = "2"
+$env:GGML_MOE_LOCAL_Q = "1"
+$env:GGML_MOE_LPT = "1"
+$env:GGML_MOE_TAIL_SPLIT = "0"
+$env:GGML_IQK_DYN_CHUNK = "256"
+$env:GGML_IQK_PP_DYN_TILE = "1"
+$env:GGML_DN_DYN_HEAD = "1"
+$env:GGML_MTP_EXPS_TYPE = ""
+$env:GGML_MTP_EXPERT_USED = "0"
+$env:GGML_WIN_PREWARM_HOT = "0"
+
+$ExFoldTable = Join-Path $LowendDir "calibration\qwen4_exfold.bin"
+if (-not (Test-Path $ExFoldTable)) { $ExFoldTable = Join-Path $RepoRoot "desktop_opt\qwen4_exfold.bin" }
+$UseExFold = (($ExFold -or $Fast) -and -not $Lossless -and (Test-Path $ExFoldTable))
+if ($UseExFold) {
+    $env:GGML_EXFOLD_PATH       = $ExFoldTable
+    $env:GGML_EXFOLD_P_PP       = "4"
+    $env:GGML_EXFOLD_P_TG       = "6"
+    $env:GGML_EXFOLD_D_PP       = "0"
+    $env:GGML_EXFOLD_D_TG       = "18"
+    $env:GGML_EXFOLD_PP_PROTECT = "0"
+    $env:GGML_EXFOLD_EXACT_T0   = "1"
+    $env:GGML_EXFOLD_D_REMAP    = "1"
+    $env:GGML_EXFOLD_RENORM     = "0"
+    $env:GGML_EXFOLD_MAX_LOSS   = "0.99"
+    $env:GGML_EXFOLD_DROP_ONLY  = "0"
+    $env:GGML_EXFOLD_STATS      = "0"
+    Write-Host "ExFold enabled (P_PP=4, P_TG=6, D_TG=18, table=$ExFoldTable)" -ForegroundColor Cyan
+} else {
+    Remove-Item Env:GGML_EXFOLD_PATH -ErrorAction SilentlyContinue
+}
+
+if ($Fast) {
+    $env:GGML_MTP_DYN_BASE = "0"
+    $env:GGML_MTP_DYN_P = "0.92"
+    $env:GGML_SPEC_LENIENT_P = "0.50"
+    $env:GGML_PP_SER_K = if ($UseExFold) { "0" } else { "4" }
+    $SpecArg = "mtp:n_max=5,p_min=0.55"
+} elseif ($DynMtp) {
+    $env:GGML_MTP_DYN_BASE = "3"
+    $env:GGML_MTP_DYN_P = "0.90"
+    $env:GGML_SPEC_LENIENT_P = "0"
+    $env:GGML_PP_SER_K = "0"
+    $SpecArg = "mtp:n_max=5,p_min=0.70"
+} else {
+    $env:GGML_MTP_DYN_BASE = "0"
+    $env:GGML_MTP_DYN_P = "0.92"
+    $env:GGML_SPEC_LENIENT_P = "0"
+    $env:GGML_PP_SER_K = "0"
+    $SpecArg = "mtp:n_max=5,p_min=0.70"
+}
+
+if ($FullVocab) {
+    $env:GGML_TARGET_VOCAB_LIMIT = "0"
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"
+        $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "65536"
+        $env:GGML_MTP_VOCAB_CYR = "12288"
+        $env:GGML_MTP_DYN_D2T = "1"
+        $env:GGML_MTP_D2T_V0 = "65536"
+        $env:GGML_MTP_D2T_V1 = "16384"
+    }
+} else {
+    $env:GGML_TARGET_VOCAB_LIMIT = if ($Fast48k) { "49152" } else { "65536" }
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"
+        $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "32768"
+        $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "1"
+        $env:GGML_MTP_D2T_V0 = "32768"
+        $env:GGML_MTP_D2T_V1 = "16384"
+    }
+}
+
+if ($Fast) {
+    # Lenient MTP accept (0.50) works best with greedy drafts (MTP_PROB=0, MTP_SURVIVAL=0) + Dynamic-d2t
+    $env:GGML_MTP_PROB = "0"
+    $env:GGML_MTP_SURVIVAL = "0"
+} else {
+    # Desktop 32 GB RAM: MTP_PROB=1 (+4.8% at temp=1.0) + Dynamic-d2t (-28% MTP ms),
+    # MTP_SURVIVAL=0 (laptop NVMe surv_cost cuts Code drafts early on 32 GB Desktop RAM)
+    $env:GGML_MTP_PROB = "1"
+    $env:GGML_MTP_PROB_PMIN_SCALE = "1.00"
+    $env:GGML_MTP_PROB_TEMP_SCALE = "0.85"
+    $env:GGML_MTP_SURVIVAL = "0"
+}
+
+$env:KMP_BLOCKTIME = "infinite"
+Remove-Item Env:GGML_WIN_MLOCK_MIB, Env:OMP_WAIT_POLICY, Env:OMP_PROC_BIND, Env:OMP_PLACES -ErrorAction SilentlyContinue
+
+$ikArgs = @(
+    "-m", "`"$ModelPath`""
+    "--host", "127.0.0.1"
+    "--port", "$Port"
+    "--jinja"
+    "-ngl", "0"
+    "-t", "$Threads"
+    "-tb", "$BatchThreads"
+    "-td", "$DraftThreads"
+    "-rtr"
+    "-mqkv"
+    "-dple"
+    "-c", "$Ctx"
+    "-np", "1"
+    "--cache-ram", "0"
+    "-fa", "on"
+    "-ctk", "q8_KV"
+    "-ctv", "q8_0"
+    "-ictk", "q8_0"
+    "-b", "256"
+    "-ub", "128"
+    "-wgt", "8"
+    "-amb", "128"
+    "--threads-http", "2"
+    "--spec-type", $SpecArg
+    "--spec-ckpt-mode", "per-step"
+    "-mtprot", "iq3_k_r4"
+    "--temp", "1.0"
+    "--top-p", "0.95"
+    "--top-k", "20"
+    "--min-p", "0.0"
+)
+if ($NoPromptCache) {
+    $ikArgs += @("--ctx-checkpoints", "0")
+} else {
+    $ckptDir = Join-Path $env:TEMP "qwen4_ctx_ckpts"
+    New-Item -ItemType Directory -Force -Path $ckptDir | Out-Null
+    $ikArgs += @("--ctx-checkpoints", "4", "--ctx-ckpt-live-n", "1", "--ctx-ckpt-spill-dir", "`"$ckptDir`"")
+}
+if ($Fast -and -not $UseExFold) {
+    $ikArgs += @("-ser", "5,0.40")
+}
+if ($ReasoningEffort -ne "") {
+    $ikArgs += @("--reasoning-effort", $ReasoningEffort)
+}
+if ($NoWebUI) {
+    $ikArgs += @("--webui", "none")
+}
+
+Write-Host "Starting Desktop PGO server ($ExePath, -t $Threads, -tb $BatchThreads, -td $DraftThreads, -c $Ctx) ..."
+$p = Start-Process -FilePath $ExePath -WorkingDirectory $BinDir -ArgumentList $ikArgs -NoNewWindow -PassThru
+try { $p.PriorityClass = 'AboveNormal' } catch {}
+$p.WaitForExit()

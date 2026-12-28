@@ -162,3 +162,17 @@ a.out
 a.out.*
 .dev
 .github
+
+# lowend_ik_llama.cpp local workspace artifacts
+/build_*/
+/desktop_opt/
+/HANDOFF_LAPTOP.md
+/run_desktop.ps1
+/run_laptop.ps1
+*.bak_*
+*.zip
+*.profraw
+*.profdata
+*.gguf
+*.exe
+
