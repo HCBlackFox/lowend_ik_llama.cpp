@@ -17,6 +17,7 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
   - Stochastic draft temp calibration (`GGML_MTP_PROB=1`, `temp_scale=0.85`, `+4.8%` at `temp=1.0`).
   - Online survival depth stopping (`GGML_MTP_SURVIVAL=1` for 16 GB NVMe laptops; disabled on 32 GB Desktop RAM).
 - **AVX2 SIMD Argmax (`GGML_PP_SIMD_ARGMAX=1`)**: 100% 0-ULP bit-exact NaN-safe / first-tie-preserving replacement for `std::max_element`.
+- **Halved `IQ3_XXS` Single-`vpmaddwd` Kernel, Hoisted PLE Gather & Shared MoE LPT Schedule** (`e1563727`): Halved-grid `IQ3_XXS_R4` AVX2 dot kernel (avoiding transpose + stack spill through `m=8`), single graph-wide PLE embedding gather reused across PLE layers, and shared single-pass MoE LPT task schedule built once on thread 0.
 - **SSD-LLaMA Contiguous Expert-Pack (`lowend/build_optimized_gguf.py --expert-pack`)**: Offline packs each `(layer, expert)` `[up | gate | down]` triplet contiguously on 4 KiB boundaries (zero-copy strided load, `-11.5 GiB` Private RAM, 1 sequential NVMe read instead of 3 scattered faults).
 - **Windows Direct I/O v3 (`GGML_PP_MOE_DIO=1`)**: Overlapped async ring buffer for streaming cold experts directly off NVMe on 16 GB laptops without thrashing the OS file cache (disabled on 32 GB desktops).
 - **Windows 2 MiB Large Pages + Async PLE Prefetch** (`GGML_WIN_EXP_LP_MIB=5000`, `GGML_WIN_PLE_PREFETCH=2`): Overlaps Shard-2 per-layer-embedding reads with Layer 0 and eliminates TLB misses on hot weights.
@@ -38,11 +39,30 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
 | `-Fast` (ExFold + lenient) | `temp=1.0` (real chat) | `24.5` | `25.9` | **`26.1`** | **`108.8–111.0`** |
 
 ### Laptop — AMD Ryzen 7 5700U (8C/16T Zen 2, 16 GB DDR4-3200, NVMe, Expert-Pack, `DIO=1`)
+
+#### Previous Pre-`e1563727` Baselines
 | Config | Combined Prefill (t/s) | 128-tok Decode (t/s) | Peak Process Commit |
 |---|---:|---:|---:|
 | Pre-DIO baseline | `56.75` | `17.81` | `862.6 MiB` |
 | Local v3 + HC Package 1 + DIO v3 | **`65.66–68.68`** | **`16.75–20.06`** | **`857.5 MiB`** |
 | HC Package 1 isolated (DIO off) | **`66.73`** (`+18.9%`) | **`18.49`** (`+21.4%`) | `852.3 MiB` |
+
+#### `e1563727` Clang 23.1.8 (`llvm-mingw`) ThinLTO + PGO (`-t 8 -tb 8 -td 6 -c 4096`, non-elevated user session)
+| Mode | `pp2k` Cold / Warm (t/s) | `pp_code` / `qa2k` (t/s) | **Combined 4× PP (9,165 tok)** | `tg128_code` / `tg512_r2r` / `tg256_chat` (post-PP) | Peak Commit | `QA` Needle |
+|---|---:|---:|---:|---:|---:|---|
+| **Default Lossless (`DIO=1`, `ub=512`)** | `75.89` / `82.32` | `71.71` / `78.36` | **`76.92 t/s`** | `16.23` / `15.31` / `17.26 t/s` | `832.4 MiB` | Pass |
+| Default Lossless (`DIO=0`, `-NoDio`) | `72.14` / `86.52` | `53.72` / `59.37` | `66.19 t/s` | `11.49` / `17.16` / `14.28 t/s` | `827.2 MiB` | Pass |
+| **`-ExFold` (`P_PP=4`, `DIO=1`, `ub=128`)** | `88.15` / `96.62` | `78.55` / `100.44` | **`90.05 t/s`** | `20.46` / `19.48` / `17.78 t/s` | **`673.7 MiB`** | Pass |
+| **`-Fast` (`P_PP=3` + lenient, `DIO=1`)** | `97.95` / **`103.42`** | `97.92` / `99.71` | **`99.73 t/s`** | `19.55` / **`21.30`** / **`20.05 t/s`** | **`673.8 MiB`** | Pass |
+
+#### Head-to-Head Laptop TG A/B (Fresh Thermal State, 896 Total Tokens, 100% Bit-Exact SHA-256)
+| Mode & Build | `tg128_code` (greedy) | `tg512_r2r` (greedy) | `tg256_chat` (`temp=1.0`) | **Combined 896-tok TG** | Commit |
+|---|---:|---:|---:|---:|---:|
+| Default Lossless — `m23pgo` (prev PGO baseline) | `18.27` | **`16.14`** | `13.64` | **`15.59 t/s`** | `808.3 MiB` |
+| Default Lossless — `v3_alloc` (prev pre-`e1563727`, non-PGO) | `18.53` | `14.75` | `12.35` | `14.37 t/s` | `787.4 MiB` |
+| **Default Lossless — `e1563727` ThinLTO + PGO** | **`19.14`** (`+4.8%`) | `15.08` | **`15.11`** (`+10.8%`) | **`15.56 t/s`** (`+8.3%` vs `v3_alloc`) | **`785.8 MiB`** |
+| `-Fast` — `m23pgo` (prev PGO baseline) | `20.78` | `21.43` | `19.54` | `20.76 t/s` | `663.1 MiB` |
+| **`-Fast` — `e1563727` ThinLTO + PGO** | **`22.27`** (`+7.2%`) | **`21.85`** (`+2.0%`) | **`20.22`** (`+3.5%`) | **`21.41 t/s`** (**`+3.1%`**) | **`659.4 MiB`** |
 
 ---
 
