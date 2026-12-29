@@ -30931,6 +30931,20 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     ggml_win_moe_prefetch_layer(tensor->src[0], tensor->src[1], down, ids);
                 }
 #endif
+#if GGML_USE_IQK_MULMAT
+                if (params->ith == 0 && iqk_iq3s_nibble_enabled()) {
+                    iqk_iq3s_nibble_register(tensor->src[0]);
+                    if (tensor->src[1]) iqk_iq3s_nibble_register(tensor->src[1]);
+                    const struct ggml_tensor * ids_n = tensor->src[3];
+                    for (int look = 1; look <= 8 && i + look < cgraph->n_nodes; ++look) {
+                        const struct ggml_tensor * nxt = cgraph->nodes[i + look];
+                        if (nxt && nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids_n) {
+                            iqk_iq3s_nibble_register(nxt->src[0]);
+                            break;
+                        }
+                    }
+                }
+#endif
 #if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
                 if (cgraph && i + 1 < cgraph->n_nodes &&
                     ggml_compute_forward_moe_single_pass(params, tensor, cgraph->nodes[i + 1], i)) {

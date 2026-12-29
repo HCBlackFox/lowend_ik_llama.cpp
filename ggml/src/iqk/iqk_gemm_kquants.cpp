@@ -3819,12 +3819,22 @@ static inline void pp_k45_dot_wave_avx2(
     }
 }
 
+static inline int iqk_pp_y_chunk(size_t bs) {
+    static const int env_yc = []() {
+        const char * e = std::getenv("GGML_IQK_Y_CHUNK");
+        int v = (e && e[0] != '\0') ? std::atoi(e) : 0;
+        return (v >= 8 && v <= 64) ? v : 0;
+    }();
+    if (env_yc > 0) return env_yc;
+    return ((bs >= 4096) && ((bs & 4095) == 0)) ? 16 : 64;
+}
+
 template<class Block, bool high_bit>
 static void pp_k45_multi(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x, int ny) {
     GGML_ASSERT(nrc_x % 4 == 0 && ny > 0 && ny <= 128);
-    // Keep y activations inside Zen 2's 32 KiB L1D (64 * 292B = 18.7 KiB) and avoid 8-way L2 set conflicts
-    // at power-of-2 >=16 KiB output strides (e.g., attn_qkv Nx=8192 -> 32 KiB stride).
-    const int y_chunk = ((info.bs >= 4096) && ((info.bs & 4095) == 0)) ? 16 : 64;
+    // Keep y activations inside L1D (64 * 292B = 18.7 KiB) and avoid 8-way L2 set conflicts
+    // at power-of-2 >=16 KiB output strides (overridable via GGML_IQK_Y_CHUNK=64 on Coffee Lake).
+    const int y_chunk = iqk_pp_y_chunk(info.bs);
     const block_q8_K * rows[64];
     const __m256i mf = _mm256_set1_epi8(15), m30 = _mm256_set1_epi8(0x30);
     alignas(32) __m256 sums[64];
@@ -3963,7 +3973,7 @@ static inline void pp_q6k_dot_wave_avx2(
 
 static void mul_mat_q6_k_r4_q8_k_multi(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x, int nrc_y) {
     GGML_ASSERT(nrc_x % 4 == 0 && nrc_y > 0 && nrc_y <= 128);
-    const int y_chunk = ((info.bs >= 4096) && ((info.bs & 4095) == 0)) ? 16 : 64;
+    const int y_chunk = iqk_pp_y_chunk(info.bs);
     const block_q8_K * y_rows[64];
     const bool pp_q7 = (iqk_get_pp_q7_active() != 0);
     const __m256i m4 = _mm256_set1_epi8(0xf);
@@ -4034,7 +4044,7 @@ static void mul_mat_iq4_xs_r8_q8_k_avx2_multi(int n, const void * vx, size_t bx,
     GGML_ASSERT(nrc_x % 8 == 0);
     constexpr int k_max_ny = 128;
     GGML_ASSERT(nrc_y > 0 && nrc_y <= k_max_ny);
-    const int y_chunk = ((info.bs >= 4096) && ((info.bs & 4095) == 0)) ? 16 : 64;
+    const int y_chunk = iqk_pp_y_chunk(info.bs);
     const block_q8_K * y_rows[64];
     const int nbl = n / QK_K;
     const bool pp_q7 = (iqk_get_pp_q7_active() != 0);

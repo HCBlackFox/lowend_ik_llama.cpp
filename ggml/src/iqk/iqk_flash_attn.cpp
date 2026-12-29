@@ -122,14 +122,12 @@ bool iqk_fa_indexed_kv_heads_rows(int int_type_k, int int_type_v, int Dk, int Dv
         char * work, int ith, int nth) {
     const int rk2     = neq2/nek2;
     const int nunit   = neq1*nek2;
-    const int upt     = (nunit + nth - 1)/nth;
-    const int u_first = std::min(ith*upt, nunit);
-    const int u_last  = std::min(u_first + upt, nunit);
     auto work_k = work + size_t(ith)*(row_size_k + row_size_v + 64)*nkv;
     auto work_v = work_k + row_size_k*nkv;
     auto work_m = (ggml_fp16_t *)(work_v + row_size_v*nkv);
 
-    for (int u = u_first; u < u_last; ++u) {
+    // Strided over query-head units to balance causal attention work evenly across threads (0-ULP bit-exact)
+    for (int u = ith; u < nunit; u += nth) {
         const int iq = u/nek2, g = u - iq*nek2;
         auto ig = (const int *)(idx + iq*idx_nb2 + g*idx_nb1);
         auto M  = (const ggml_fp16_t *)((const char *)mask + size_t(iq)*stride_m);
@@ -888,37 +886,35 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // I keep changing my mind what is the best strategy to split the threads when processing
     // multiple heads. This is my current thinking, the commented out code below was the previous.
     int ntg = nth/simple_gcd(neq2*neq3, nth);
-    int neq1g = (neq1 + ntg - 1)/ntg;
-    //int64_t work_per_slice = D*nek1*neq1;
-    //int ntg = 1;
-    //
-    // When neq1 is large, it is better to have more than one thread process one (iq2,iq3) matrix
-    // But we also want each thread to process the same amount of rows, so neq1 must be a multiple of
-    // the number of threads processing the (iq2, iq3) matrix.
-    //
-    //if (neq1 >= 8*nth) {
-    //    if      (nth%8 == 0 && neq1%8 == 0 && work_per_slice >= (1 << 23)) ntg = 8;
-    //    else if (nth%4 == 0 && neq1%4 == 0 && work_per_slice >= (1 << 21)) ntg = 4;
-    //    else if (nth%2 == 0 && neq1%2 == 0 && work_per_slice >= (1 << 19)) ntg = 2;
-    //}
+    // Symmetrically fold early + late causal query slices across ntg threads so every thread
+    // evaluates identical total causal triangle area (100% 0-ULP bit-exact, eliminates causal barrier wait).
+    const bool fold_causal = (ntg > 1 && neq1 >= 2 * ntg);
+    const int  n_slices    = fold_causal ? (2 * ntg) : ntg;
+    const int  neq1g       = (neq1 + n_slices - 1) / n_slices;
+
     int counter = 0;
     for (int64_t iq3 = 0; iq3 < neq3; iq3++) {
         for (int64_t iq2 = 0; iq2 < neq2; iq2++) {
             auto sinksf = sinks ? (const float *)sinks + iq2 : nullptr;
             if (counter++ % (nth/ntg) == ith/ntg) {
-                int iq1 = (ith%ntg)*neq1g;
-                int this_neq1 = std::min(neq1g, neq1-iq1);
-                if (this_neq1 > 0) {
-                    auto rel_bias = bias_for(iq1, iq2, 0, false);
-                    if (!iqk_flash_attn_impl(int_type_k, int_type_v,
-                                Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
-                                (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
-                                (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
-                                (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
-                                mask ? (const void  *)((const char *)mask + size_t(iq1)*stride_m) : nullptr, sinksf, 0,
-                                scale, softcap,
-                                (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr,
-                                &rel_bias)) return false;
+                const int g = ith % ntg;
+                const int slice_ids[2] = { g, 2 * ntg - 1 - g };
+                const int n_passes = fold_causal ? 2 : 1;
+                for (int pass = 0; pass < n_passes; ++pass) {
+                    int iq1 = slice_ids[pass] * neq1g;
+                    int this_neq1 = std::min(neq1g, neq1 - iq1);
+                    if (this_neq1 > 0) {
+                        auto rel_bias = bias_for(iq1, iq2, 0, false);
+                        if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                                    Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
+                                    (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
+                                    (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
+                                    (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
+                                    mask ? (const void  *)((const char *)mask + size_t(iq1)*stride_m) : nullptr, sinksf, 0,
+                                    scale, softcap,
+                                    (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr,
+                                    &rel_bias)) return false;
+                    }
                 }
             }
         }

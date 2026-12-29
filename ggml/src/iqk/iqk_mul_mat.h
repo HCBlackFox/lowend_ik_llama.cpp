@@ -121,6 +121,10 @@ IQK_API void   iqk_deltalog_reset_layer(void * buf);
 IQK_API bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth);
 IQK_API size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread);
 
+// Opt-in exact 0-ULP nibble-packed IQ3_S_R4 runtime cache (GGML_IQ3S_NIBBLE_MIB > 0; default 0 = OFF)
+IQK_API int  iqk_iq3s_nibble_enabled(void);
+IQK_API void iqk_iq3s_nibble_register(const struct ggml_tensor * t);
+
 #ifdef __cplusplus
 }
 #endif

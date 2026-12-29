@@ -3,6 +3,20 @@
 #ifdef IQK_IMPLEMENT
 
 #include "ggml-impl.h"
+#include "iqk_mul_mat.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <malloc.h>
+#endif
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -2218,9 +2232,222 @@ static void mul_mat_iq3_s_r4_q8_k_1(int n, const void * vx, size_t bx, const Dat
 }
 #endif
 
+#if defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+// ============================================================================
+// Exact 0-ULP Nibble-Packed IQ3_S_R4 Runtime Cache (opt-in: GGML_IQ3S_NIBBLE_MIB > 0)
+//   Every IQ3_S weight w is odd in {-15,-13,...,-1,+1,...,+15} -> u = (w + 15) / 2 in [0..15].
+//   Packs 2 nibbles/byte -> 544 B/block (vs 440 B), eliminating 512-entry LUT + sign unpack
+//   (760 -> 48 instructions/superblock) with exact integer identity:
+//     sum(sc * w * y) = 2 * sum(sc * u * y) - 15 * sum(sc * y)  (0-ULP bit-exact!)
+// ============================================================================
+struct alignas(32) block_iq3_s_r4_nib {
+    uint8_t     nib[8][2][32]; // 512 bytes: nib[ib][0] = lo(u0)|hi(u2), nib[ib][1] = lo(u1)|hi(u3)
+    uint8_t     scales[16];
+    ggml_fp16_t d[4];
+    uint8_t     pad[8];        // total = 544 bytes (32-byte aligned)
+};
+static_assert(sizeof(block_iq3_s_r4_nib) == 544, "block_iq3_s_r4_nib size");
+
+struct Iq3sNibRange {
+    const char             * src_base;
+    const char             * src_end;
+    const block_iq3_s_r4_nib * dst_base;
+};
+
+static constexpr int kMaxIq3sNibRanges = 256;
+static Iq3sNibRange          g_iq3s_nib_ranges[kMaxIq3sNibRanges];
+static std::atomic<int>      g_iq3s_nib_n{0};
+static std::mutex            g_iq3s_nib_mtx;
+static size_t                g_iq3s_nib_used_bytes = 0;
+static size_t                g_iq3s_nib_cap_bytes  = 0;
+static int                   g_iq3s_nib_enabled    = -1;
+
+static inline const block_iq3_s_r4_nib * iqk_iq3s_nibble_lookup(const void * vx) {
+    const int n = g_iq3s_nib_n.load(std::memory_order_acquire);
+    if (n == 0) return nullptr;
+    const char * p = (const char *)vx;
+    static thread_local int tl_hint[3] = { 0, 1, 2 };
+    for (int h = 0; h < 3; ++h) {
+        int idx = tl_hint[h];
+        if (idx >= 0 && idx < n) {
+            const Iq3sNibRange & r = g_iq3s_nib_ranges[idx];
+            if (p >= r.src_base && p < r.src_end) {
+                const size_t off = (size_t)(p - r.src_base);
+                if (off % sizeof(block_iq3_s_r4) == 0) {
+                    return r.dst_base + (off / sizeof(block_iq3_s_r4));
+                }
+                return nullptr;
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const Iq3sNibRange & r = g_iq3s_nib_ranges[i];
+        if (p >= r.src_base && p < r.src_end) {
+            tl_hint[2] = tl_hint[1];
+            tl_hint[1] = tl_hint[0];
+            tl_hint[0] = i;
+            const size_t off = (size_t)(p - r.src_base);
+            if (off % sizeof(block_iq3_s_r4) == 0) {
+                return r.dst_base + (off / sizeof(block_iq3_s_r4));
+            }
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static void iq3s_r4_convert_blocks_avx2(const block_iq3_s_r4 * src, block_iq3_s_r4_nib * dst, size_t n_blocks) {
+    const __m256i smask = _mm256_set1_epi8(1);
+    const __m256i v15   = _mm256_set1_epi8(15); // w + 15 in {0,2,...,30} -> >>1 in [0..15]
+    const __m256i m0f   = _mm256_set1_epi8(0x0f);
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const block_iq3_s_r4 & sb = src[b];
+        block_iq3_s_r4_nib   & db = dst[b];
+        std::memcpy(db.scales, sb.scales, 16);
+        std::memcpy(db.d,      sb.d,      sizeof(sb.d));
+        const uint8_t * qs = sb.qs;
+        const uint8_t * qh = sb.qh;
+        for (int ib = 0; ib < 8; ++ib) {
+            uint32_t q0 = (uint32_t)qh[0] << 8, q1 = (uint32_t)qh[1] << 8, q2 = (uint32_t)qh[2] << 8, q3 = (uint32_t)qh[3] << 8;
+            uint32_t q4 = (uint32_t)qh[0] << 4, q5 = (uint32_t)qh[1] << 4, q6 = (uint32_t)qh[2] << 4, q7 = (uint32_t)qh[3] << 4;
+            const auto signs128 = _mm_loadu_si128((const __m128i *)sb.signs + ib);
+            const auto signs    = MM256_SET_M128I(_mm_srli_epi16(signs128, 4), signs128);
+            const __m256i svec[4] = {
+                _mm256_or_si256(_mm256_slli_epi16(signs, 7), smask),
+                _mm256_or_si256(_mm256_slli_epi16(signs, 6), smask),
+                _mm256_or_si256(_mm256_slli_epi16(signs, 5), smask),
+                _mm256_or_si256(_mm256_slli_epi16(signs, 4), smask),
+            };
+            __m256i u[4];
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t * p = qs + 8 * i;
+                const __m256i raw_q = _mm256_set_epi32(
+                    iq3s_grid[p[7] | (q7 & 0x100u)], iq3s_grid[p[6] | (q6 & 0x100u)],
+                    iq3s_grid[p[5] | (q5 & 0x100u)], iq3s_grid[p[4] | (q4 & 0x100u)],
+                    iq3s_grid[p[3] | (q3 & 0x100u)], iq3s_grid[p[2] | (q2 & 0x100u)],
+                    iq3s_grid[p[1] | (q1 & 0x100u)], iq3s_grid[p[0] | (q0 & 0x100u)]);
+                const __m256i w15 = _mm256_add_epi8(_mm256_sign_epi8(raw_q, svec[i]), v15);
+                u[i] = _mm256_and_si256(_mm256_srli_epi16(w15, 1), m0f);
+                q0 >>= 1; q1 >>= 1; q2 >>= 1; q3 >>= 1;
+                q4 >>= 1; q5 >>= 1; q6 >>= 1; q7 >>= 1;
+            }
+            qs += 32; qh += 4;
+            _mm256_store_si256((__m256i *)db.nib[ib][0], _mm256_or_si256(u[0], _mm256_slli_epi16(u[2], 4)));
+            _mm256_store_si256((__m256i *)db.nib[ib][1], _mm256_or_si256(u[1], _mm256_slli_epi16(u[3], 4)));
+        }
+    }
+}
+
+template <int W>
+static inline void iq3_s_r4_nib_dot_wave_avx2(
+        int iy0, int ibl,
+        const block_q8_K * const * y_rows,
+        const block_iq3_s_r4_nib * blk,
+        const __m256i sc_blk[8],
+        __m256i sc_b0, __m256i sc_b1, __m128 dl, float * acc_buf) {
+    const __m256i m0f   = _mm256_set1_epi8(0x0f);
+    const __m256i v1_16 = _mm256_set1_epi16(1);
+    __m256i isum[W];
+    const __m256i * y_ptr[W];
+    for (int k = 0; k < W; ++k) {
+        isum[k]  = _mm256_setzero_si256();
+        y_ptr[k] = (const __m256i *)y_rows[iy0 + k][ibl].qs;
+    }
+    for (int ib = 0; ib < 8; ++ib) {
+        const __m256i p02 = _mm256_load_si256((const __m256i *)blk->nib[ib][0]);
+        const __m256i p13 = _mm256_load_si256((const __m256i *)blk->nib[ib][1]);
+        const __m256i u0  = _mm256_and_si256(p02, m0f);
+        const __m256i u1  = _mm256_and_si256(p13, m0f);
+        const __m256i u2  = _mm256_and_si256(_mm256_srli_epi16(p02, 4), m0f);
+        const __m256i u3  = _mm256_and_si256(_mm256_srli_epi16(p13, 4), m0f);
+        const __m256i sc  = sc_blk[ib];
+        for (int k = 0; k < W; ++k) {
+            const __m256i y = _mm256_loadu_si256(y_ptr[k] + ib);
+            __m256i acc16 = _mm256_maddubs_epi16(u0, _mm256_shuffle_epi32(y, 0x00));
+            acc16 = _mm256_add_epi16(acc16, _mm256_maddubs_epi16(u1, _mm256_shuffle_epi32(y, 0x55)));
+            acc16 = _mm256_add_epi16(acc16, _mm256_maddubs_epi16(u2, _mm256_shuffle_epi32(y, 0xaa)));
+            acc16 = _mm256_add_epi16(acc16, _mm256_maddubs_epi16(u3, _mm256_shuffle_epi32(y, 0xff)));
+            isum[k] = _mm256_add_epi32(isum[k], _mm256_madd_epi16(sc, acc16));
+        }
+    }
+    for (int k = 0; k < W; ++k) {
+        const int iy = iy0 + k;
+        const __m256i bs32   = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y_rows[iy][ibl].bsums), v1_16);
+        const __m256i bs16   = _mm256_packs_epi32(bs32, bs32);
+        const __m256i bias0  = _mm256_madd_epi16(sc_b0, _mm256_shuffle_epi32(bs16, 0x00));
+        const __m256i bias1  = _mm256_madd_epi16(sc_b1, _mm256_shuffle_epi32(bs16, 0x55));
+        const __m256i bias   = _mm256_add_epi32(bias0, bias1);
+        const __m256i bias15 = _mm256_sub_epi32(_mm256_slli_epi32(bias, 4), bias);
+        const __m256i net    = _mm256_sub_epi32(_mm256_slli_epi32(isum[k], 1), bias15);
+        const __m128i sum4   = _mm_add_epi32(_mm256_castsi256_si128(net), _mm256_extracti128_si256(net, 1));
+        const __m128  a      = _mm_load_ps(acc_buf + 4 * iy);
+        _mm_store_ps(acc_buf + 4 * iy, _mm_fmadd_ps(_mm_mul_ps(dl, _mm_set1_ps(y_rows[iy][ibl].d)), _mm_cvtepi32_ps(sum4), a));
+    }
+}
+
+static void mul_mat_iq3_s_r4_nib_q8_k_any(int n, const block_iq3_s_r4_nib * nib_base, const DataInfo& info, int nrc_x, int nrc_y) {
+    GGML_ASSERT(nrc_x % 4 == 0);
+    constexpr int k_max_ny = 128;
+    GGML_ASSERT(nrc_y > 0 && nrc_y <= k_max_ny);
+    const block_q8_K * y_rows[k_max_ny];
+    for (int iy = 0; iy < nrc_y; ++iy) y_rows[iy] = (const block_q8_K *)info.src1_row(iy);
+    const int nbl = n / QK_K;
+    const __m128i m0f_128 = _mm_set1_epi8(0x0f);
+    const __m128i m01_128 = _mm_set1_epi8(1);
+    alignas(16) float acc_buf[4 * k_max_ny];
+    alignas(32) __m256i sc_blk[8];
+
+    for (int ix = 0; ix < nrc_x; ix += 4) {
+        const block_iq3_s_r4_nib * iq3 = nib_base + (size_t)(ix >> 2) * (size_t)nbl;
+        const __m128 vzero_f = _mm_setzero_ps();
+        for (int iy = 0; iy < nrc_y; ++iy) _mm_store_ps(acc_buf + 4 * iy, vzero_f);
+        for (int ibl = 0; ibl < nbl; ++ibl) {
+            const block_iq3_s_r4_nib * blk = iq3 + ibl;
+            const uint32_t * scales32 = (const uint32_t *)blk->scales;
+            const __m128i scale_bits = _mm_loadu_si128((const __m128i *)blk->scales);
+            const __m128i s_lo = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(scale_bits, m0f_128), 1), m01_128);
+            const __m128i s_hi = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(scale_bits, 4), m0f_128), 1), m01_128);
+            const __m128i p01  = _mm_unpacklo_epi8(s_lo, _mm_srli_si128(s_lo, 4));
+            const __m128i p23  = _mm_unpacklo_epi8(_mm_srli_si128(s_lo, 8), _mm_srli_si128(s_lo, 12));
+            const __m128i p45  = _mm_unpacklo_epi8(s_hi, _mm_srli_si128(s_hi, 4));
+            const __m128i p67  = _mm_unpacklo_epi8(_mm_srli_si128(s_hi, 8), _mm_srli_si128(s_hi, 12));
+            const __m256i sc_b0 = MM256_SET_M128I(_mm_cvtepu8_epi16(p45), _mm_cvtepu8_epi16(p01));
+            const __m256i sc_b1 = MM256_SET_M128I(_mm_cvtepu8_epi16(p67), _mm_cvtepu8_epi16(p23));
+            const __m128  dl    = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)blk->d));
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t sc = scales32[ib & 3];
+                if (ib >= 4) sc >>= 4;
+                sc = ((sc & 0x0f0f0f0fu) << 1) | 0x01010101u;
+                const auto scales16 = _mm256_cvtepi8_epi16(_mm_set1_epi32((int)sc));
+                sc_blk[ib] = _mm256_unpacklo_epi16(scales16, scales16);
+            }
+            int iy0 = 0;
+            for (; iy0 + 4 <= nrc_y; iy0 += 4) {
+                iq3_s_r4_nib_dot_wave_avx2<4>(iy0, ibl, y_rows, blk, sc_blk, sc_b0, sc_b1, dl, acc_buf);
+            }
+            switch (nrc_y - iy0) {
+                case 1: iq3_s_r4_nib_dot_wave_avx2<1>(iy0, ibl, y_rows, blk, sc_blk, sc_b0, sc_b1, dl, acc_buf); break;
+                case 2: iq3_s_r4_nib_dot_wave_avx2<2>(iy0, ibl, y_rows, blk, sc_blk, sc_b0, sc_b1, dl, acc_buf); break;
+                case 3: iq3_s_r4_nib_dot_wave_avx2<3>(iy0, ibl, y_rows, blk, sc_blk, sc_b0, sc_b1, dl, acc_buf); break;
+                default: break;
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, _mm_load_ps(acc_buf + 4 * iy));
+        }
+    }
+}
+#endif
+
 template <int nrc_y>
 static void mul_mat_iq3_s_r4_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%4 == 0);
+#if defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+    if (const block_iq3_s_r4_nib * nib = iqk_iq3s_nibble_lookup(vx)) {
+        mul_mat_iq3_s_r4_nib_q8_k_any(n, nib, info, nrc_x, nrc_y);
+        return;
+    }
+#endif
 #ifdef HAVE_FANCY_SIMD
     if constexpr (nrc_y == 1) {
         mul_mat_iq3_s_r4_q8_k_1(n, vx, bx, info, nrc_x);
@@ -4094,6 +4321,10 @@ static inline void iq3_s_r4_dot_wave_avx2(
 
 static void mul_mat_iq3_s_r4_q8_k_multi(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x, int nrc_y) {
     GGML_ASSERT(nrc_x % 4 == 0);
+    if (const block_iq3_s_r4_nib * nib = iqk_iq3s_nibble_lookup(vx)) {
+        mul_mat_iq3_s_r4_nib_q8_k_any(n, nib, info, nrc_x, nrc_y);
+        return;
+    }
     constexpr int k_max_ny = 128;
     GGML_ASSERT(nrc_y > 0 && nrc_y <= k_max_ny);
     const block_q8_K * y_rows[k_max_ny];
@@ -4154,9 +4385,19 @@ static void mul_mat_iq3_s_r4_q8_k_multi(int n, const void * vx, size_t bx, const
                 const auto scales16 = _mm256_cvtepi8_epi16(_mm_set1_epi32((int)sc));
                 sc_blk[ib] = _mm256_unpacklo_epi16(scales16, scales16);
             }
+            static const int use_w4 = []() {
+                const char * e = std::getenv("GGML_IQ3S_WAVE_W4");
+                return (e && e[0] != '\0') ? std::atoi(e) : 0;
+            }();
             int iy0 = 0;
-            for (; iy0 + 8 <= nrc_y; iy0 += 8) {
-                iq3_s_r4_dot_wave_avx2<8>(iy0, ibl, y_rows, qx_blk, sc_blk, sc_b0, sc_b1, dl, acc_buf);
+            if (use_w4) {
+                for (; iy0 + 4 <= nrc_y; iy0 += 4) {
+                    iq3_s_r4_dot_wave_avx2<4>(iy0, ibl, y_rows, qx_blk, sc_blk, sc_b0, sc_b1, dl, acc_buf);
+                }
+            } else {
+                for (; iy0 + 8 <= nrc_y; iy0 += 8) {
+                    iq3_s_r4_dot_wave_avx2<8>(iy0, ibl, y_rows, qx_blk, sc_blk, sc_b0, sc_b1, dl, acc_buf);
+                }
             }
             switch (nrc_y - iy0) {
                 case 1: iq3_s_r4_dot_wave_avx2<1>(iy0, ibl, y_rows, qx_blk, sc_blk, sc_b0, sc_b1, dl, acc_buf); break;
@@ -5265,5 +5506,84 @@ bool iqk_set_kernels_iquants(int ne00, int typeA, int typeB, std::array<mul_mat_
 }
 
 #endif
+
+extern "C" {
+
+int iqk_iq3s_nibble_enabled(void) {
+#if defined(__x86_64__) && defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+    int v = g_iq3s_nib_enabled;
+    if (v < 0) {
+        const char * e = std::getenv("GGML_IQ3S_NIBBLE_MIB");
+        const int mib = (e && e[0] != '\0') ? std::atoi(e) : 0;
+        g_iq3s_nib_cap_bytes = (mib > 0) ? ((size_t)mib << 20) : 0;
+        v = (mib > 0) ? 1 : 0;
+        g_iq3s_nib_enabled = v;
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
+void iqk_iq3s_nibble_register(const struct ggml_tensor * t) {
+#if defined(__x86_64__) && defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+    if (!iqk_iq3s_nibble_enabled() || !t || t->type != GGML_TYPE_IQ3_S_R4 || !t->data) return;
+    if (!ggml_is_contiguous(t)) return;
+
+    const char * src_base = (const char *)t->data;
+    const int n_cur = g_iq3s_nib_n.load(std::memory_order_acquire);
+    for (int i = 0; i < n_cur; ++i) {
+        if (g_iq3s_nib_ranges[i].src_base == src_base) return;
+    }
+
+    std::lock_guard<std::mutex> lk(g_iq3s_nib_mtx);
+    const int n_chk = g_iq3s_nib_n.load(std::memory_order_relaxed);
+    if (n_chk >= kMaxIq3sNibRanges) return;
+    for (int i = 0; i < n_chk; ++i) {
+        if (g_iq3s_nib_ranges[i].src_base == src_base) return;
+    }
+
+    const size_t src_bytes = ggml_nbytes(t);
+    if (src_bytes == 0 || (src_bytes % sizeof(block_iq3_s_r4)) != 0) return;
+    const size_t n_blocks  = src_bytes / sizeof(block_iq3_s_r4);
+    const size_t dst_bytes = n_blocks * sizeof(block_iq3_s_r4_nib);
+    if (g_iq3s_nib_used_bytes + dst_bytes > g_iq3s_nib_cap_bytes) return;
+
+    void * mem = nullptr;
+    bool used_lp = false;
+#ifdef _WIN32
+    static size_t lp_min = (size_t)-1;
+    if (lp_min == (size_t)-1) {
+        lp_min = GetLargePageMinimum();
+    }
+    if (lp_min > 0) {
+        const size_t lp_sz = ((dst_bytes + lp_min - 1) / lp_min) * lp_min;
+        mem = VirtualAlloc(nullptr, lp_sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (mem) used_lp = true;
+    }
+    if (!mem) mem = _aligned_malloc(dst_bytes, 64);
+#else
+    if (posix_memalign(&mem, 64, dst_bytes) != 0) mem = nullptr;
+#endif
+    if (!mem) return;
+
+    auto * dst_blocks = (block_iq3_s_r4_nib *)mem;
+    iq3s_r4_convert_blocks_avx2((const block_iq3_s_r4 *)src_base, dst_blocks, n_blocks);
+
+    g_iq3s_nib_ranges[n_chk] = { src_base, src_base + src_bytes, dst_blocks };
+    g_iq3s_nib_used_bytes += dst_bytes;
+    g_iq3s_nib_n.store(n_chk + 1, std::memory_order_release);
+
+    if (n_chk == 0 || ((n_chk + 1) % 22) == 0) {
+        fprintf(stderr, "iqk_iq3s_nibble: converted %d tensors (%.1f MiB / %.1f MiB cap, lp=%d)\n",
+                n_chk + 1, (double)g_iq3s_nib_used_bytes / 1048576.0,
+                (double)g_iq3s_nib_cap_bytes / 1048576.0, used_lp ? 1 : 0);
+    }
+#else
+    (void)t;
+#endif
+}
+
+} // extern "C"
 
 #endif
