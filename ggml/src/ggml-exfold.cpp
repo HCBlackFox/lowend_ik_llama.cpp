@@ -28,10 +28,12 @@
 
 namespace {
 
-static constexpr uint32_t kExfoldVersion = 2;
-static constexpr int      kMaxLayers     = 128;
-static constexpr int      kMaxExperts    = 512;
-static constexpr int      kMaxK          = 16;
+static constexpr uint32_t kExfoldVersion   = 2;
+static constexpr uint32_t kBasePredVersion = 1;
+static constexpr int      kMaxLayers       = 128;
+static constexpr int      kMaxExperts      = 512;
+static constexpr int      kMaxK            = 16;
+static constexpr int      kMaxEmbd         = 8192;
 
 struct ExfoldFileHeader {
     char     magic[4];    // "EXFD"
@@ -41,6 +43,30 @@ struct ExfoldFileHeader {
     uint64_t n_tokens;
     uint32_t reserved[2];
 };
+
+struct BasePredFileHeader {
+    char     magic[4];    // "BASE"
+    uint32_t version;     // 1
+    uint32_t n_layers;
+    uint32_t n_expert;
+    uint32_t n_embd;
+    uint32_t rank;
+    uint64_t n_tokens;
+};
+
+static inline const float * get_z_row(const struct ggml_tensor * cur_z, int t, int nt) {
+    if (!cur_z || cur_z->type != GGML_TYPE_F32 || !cur_z->data) return nullptr;
+    if (cur_z->ne[2] == nt && cur_z->ne[1] == 1) {
+        return (const float *)((const char *)cur_z->data + (size_t)t * cur_z->nb[2]);
+    }
+    if (cur_z->ne[1] == nt && cur_z->ne[2] == 1) {
+        return (const float *)((const char *)cur_z->data + (size_t)t * cur_z->nb[1]);
+    }
+    if (nt == 1 && cur_z->ne[1] == 1 && cur_z->ne[2] == 1) {
+        return (const float *)cur_z->data;
+    }
+    return nullptr;
+}
 
 static inline int parse_blk_layer_id(const char * name) {
     if (!name) return -1;
@@ -82,6 +108,56 @@ static inline float dot_f32_avx2(const float * a, const float * b, int n) {
     return sum;
 }
 
+static inline float dot_f16_f32_avx2(const ggml_fp16_t * a, const float * b, int n) {
+    int i = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m256 a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(a + i + 0)));
+        __m256 a1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(a + i + 8)));
+        acc0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(b + i + 0), acc0);
+        acc1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; i + 8 <= n; i += 8) {
+        __m256 a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(a + i)));
+        acc0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(b + i), acc0);
+    }
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    float sum = _mm_cvtss_f32(s1);
+#else
+    float sum = 0.0f;
+#endif
+    for (; i < n; ++i) sum += ggml_fp16_to_fp32(a[i]) * b[i];
+    return sum;
+}
+
+static inline void saxpy_f32_avx2(float * dst, const float * src, float alpha, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 va = _mm256_set1_ps(alpha);
+    for (; i + 16 <= n; i += 16) {
+        __m256 d0 = _mm256_loadu_ps(dst + i + 0);
+        __m256 d1 = _mm256_loadu_ps(dst + i + 8);
+        d0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(src + i + 0), d0);
+        d1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(src + i + 8), d1);
+        _mm256_storeu_ps(dst + i + 0, d0);
+        _mm256_storeu_ps(dst + i + 8, d1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 d0 = _mm256_loadu_ps(dst + i);
+        d0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(src + i), d0);
+        _mm256_storeu_ps(dst + i, d0);
+    }
+#endif
+    for (; i < n; ++i) dst[i] += alpha * src[i];
+}
+
 // ============================================================================
 // Runtime ExFold state (loaded once from GGML_EXFOLD_PATH)
 // ============================================================================
@@ -104,6 +180,16 @@ struct ExfoldRuntime {
     int      max_layer   = 39;    // Default 0..39 (excludes MTP layer 40 on Qwen4-35B-A3B)
     int      stats       = 0;
     int      drop_only   = 0;     // Ablation switch: 1 = drop without folding (for A/B vs ExFold)
+    int      base_mode   = 0;     // 1 = BASE (arXiv:2609.36222v1): w^2 * e_hat_u(z) scoring + original-denom backfill
+    int      base_fill   = 1;     // 1 = BASE backfill from active set A_l, 0 = drop ablation
+    float    base_decay  = 1.0f;  // Token position weight decay in BASE batch score (1.0 = exact paper Eq. 3)
+    float    base_fill_thresh = 0.0f; // Min ratio p_backfill / p_dropped (0.0 = exact paper unconditional backfill)
+    bool     has_table   = false;
+    bool     has_base_pred = false;
+    int      base_n_layers = 0;
+    int      base_n_expert = 0;
+    int      base_n_embd   = 0;
+    int      base_rank     = 0;
     uint16_t max_loss_u16 = 64879; // 0.99 * 65535
     float    max_loss_f  = 0.99f;
 
@@ -111,6 +197,10 @@ struct ExfoldRuntime {
     std::vector<ggml_fp16_t> s_f16;
     std::vector<uint16_t>    loss_u16;
     std::vector<float>       h_norm;
+
+    // Full BASE linear energy predictor: a_f16[layer * E * d + e * d + k], b_f32[layer * E + e]
+    std::vector<ggml_fp16_t> base_a_f16;
+    std::vector<float>       base_b_f32;
 
     // Diagnostics counters
     int64_t stat_calls      = 0;
@@ -125,12 +215,6 @@ struct ExfoldRuntime {
     void init_once() {
         if (initialized) return;
         initialized = true;
-
-        const char * path = std::getenv("GGML_EXFOLD_PATH");
-        if (!path || path[0] == '\0') {
-            active = false;
-            return;
-        }
 
         auto get_env_i = [](const char * name, int def) -> int {
             const char * e = std::getenv(name);
@@ -153,12 +237,92 @@ struct ExfoldRuntime {
         max_layer    = get_env_i("GGML_EXFOLD_MAX_LAYER", 39);
         stats        = get_env_i("GGML_EXFOLD_STATS", 0);
         drop_only    = get_env_i("GGML_EXFOLD_DROP_ONLY", 0);
+        base_mode    = get_env_i("GGML_EXFOLD_BASE", 0);
+        base_fill    = get_env_i("GGML_EXFOLD_BASE_FILL", 1);
+        base_decay   = get_env_f("GGML_EXFOLD_BASE_DECAY", 1.0f);
+        base_fill_thresh = get_env_f("GGML_EXFOLD_BASE_FILL_THRESH", 0.0f);
         max_loss_f   = get_env_f("GGML_EXFOLD_MAX_LOSS", 0.99f);
         if (max_loss_f < 0.0f) max_loss_f = 0.0f;
         if (max_loss_f > 1.0f) max_loss_f = 1.0f;
         max_loss_u16 = (uint16_t)std::lround(max_loss_f * 65535.0f);
 
+        // Optional Full BASE linear energy predictor sidecar (GGML_EXFOLD_BASE_PATH)
+        const char * base_path = std::getenv("GGML_EXFOLD_BASE_PATH");
+        if (base_path && base_path[0] != '\0' && d_tg > 0) {
+            FILE * bf = std::fopen(base_path, "rb");
+            if (bf) {
+                BasePredFileHeader bh{};
+                if (std::fread(&bh, sizeof(bh), 1, bf) == 1 &&
+                    std::memcmp(bh.magic, "BASE", 4) == 0 &&
+                    bh.version == kBasePredVersion &&
+                    bh.n_layers > 0 && bh.n_layers <= (uint32_t)kMaxLayers &&
+                    bh.n_expert > 0 && bh.n_expert <= (uint32_t)kMaxExperts &&
+                    bh.n_embd > 0 && bh.n_embd <= (uint32_t)kMaxEmbd) {
+                    const size_t n_a = (size_t)bh.n_layers * (size_t)bh.n_expert * (size_t)bh.n_embd;
+                    const size_t n_b = (size_t)bh.n_layers * (size_t)bh.n_expert;
+                    base_a_f16.resize(n_a);
+                    base_b_f32.resize(n_b);
+                    bool bok = true;
+                    const size_t ed = (size_t)bh.n_expert * (size_t)bh.n_embd;
+                    for (uint32_t l = 0; l < bh.n_layers; ++l) {
+                        if (std::fread(base_a_f16.data() + (size_t)l * ed, sizeof(ggml_fp16_t), ed, bf) != ed ||
+                            std::fread(base_b_f32.data() + (size_t)l * bh.n_expert, sizeof(float), bh.n_expert, bf) != bh.n_expert) {
+                            bok = false;
+                            break;
+                        }
+                    }
+                    if (bok) {
+                        has_base_pred = true;
+                        base_n_layers = (int)bh.n_layers;
+                        base_n_expert = (int)bh.n_expert;
+                        base_n_embd   = (int)bh.n_embd;
+                        base_rank     = (int)bh.rank;
+                        base_mode     = 1;
+                        if (n_layers == 0) n_layers = base_n_layers;
+                        if (n_expert == 0) n_expert = base_n_expert;
+                        active = true;
+                        fprintf(stderr,
+                                "exfold[BASE-Full]: loaded '%s' v%u (%d layers x %d experts x %d embd, rank=%d, cal_tokens=%llu, %.2f MiB) | "
+                                "D_TG=%d fill=%d thresh=%.2f exact_t0=%d decay=%.2f layers=[%d..%d]\n",
+                                base_path, bh.version, base_n_layers, base_n_expert, base_n_embd, base_rank,
+                                (unsigned long long)bh.n_tokens,
+                                (double)(n_a * sizeof(ggml_fp16_t) + n_b * sizeof(float)) / (1024.0 * 1024.0),
+                                d_tg, base_fill, base_fill_thresh, exact_t0, base_decay, min_layer, max_layer);
+                    } else {
+                        base_a_f16.clear();
+                        base_b_f32.clear();
+                        fprintf(stderr, "exfold[BASE-Full]: truncated predictor file '%s'\n", base_path);
+                    }
+                } else {
+                    fprintf(stderr, "exfold[BASE-Full]: invalid header in '%s'\n", base_path);
+                }
+                std::fclose(bf);
+            } else {
+                fprintf(stderr, "exfold[BASE-Full]: failed to open '%s'\n", base_path);
+            }
+        }
+
         if (p_pp <= 0 && p_tg <= 0 && d_pp <= 0 && d_tg <= 0) {
+            active = false;
+            return;
+        }
+
+        const char * path = std::getenv("GGML_EXFOLD_PATH");
+        if (!path || path[0] == '\0') {
+            if (has_base_pred) {
+                return;
+            }
+            if (base_mode > 0 && d_tg > 0) {
+                // Table-free BASE-Lite (squared router weights + backfill, h_e = 1.0)
+                has_table = false;
+                n_layers  = kMaxLayers;
+                n_expert  = 0;
+                active    = true;
+                fprintf(stderr,
+                        "exfold[BASE-Lite]: table-free squared-weight mode | D_TG=%d fill=%d exact_t0=%d decay=%.2f layers=[%d..%d]\n",
+                        d_tg, base_fill, exact_t0, base_decay, min_layer, max_layer);
+                return;
+            }
             active = false;
             return;
         }
@@ -212,13 +376,15 @@ struct ExfoldRuntime {
             return;
         }
 
+        has_table = true;
         active = true;
         fprintf(stderr,
                 "exfold: loaded '%s' v%u (%d layers x %d experts, cal_tokens=%llu) | "
-                "P_PP=%d P_TG=%d D_PP=%d D_TG=%d exact_t0=%d d_remap=%d renorm=%d pp_prot=%d max_loss=%.3f layers=[%d..%d]%s\n",
+                "P_PP=%d P_TG=%d D_PP=%d D_TG=%d exact_t0=%d d_remap=%d renorm=%d pp_prot=%d max_loss=%.3f layers=[%d..%d]%s%s\n",
                 path, hdr.version, n_layers, n_expert, (unsigned long long)hdr.n_tokens,
                 p_pp, p_tg, d_pp, d_tg, exact_t0, d_pool_remap, renorm_drop, pp_protect, max_loss_f, min_layer, max_layer,
-                drop_only ? " [DROP_ONLY ABLATION]" : "");
+                drop_only ? " [DROP_ONLY ABLATION]" : "",
+                base_mode ? " [BASE-Lite TG]" : "");
     }
 };
 
@@ -422,8 +588,14 @@ void ExfoldCalibrator::save_atexit() {
 
 extern "C" {
 
-static int g_ggml_exfold_active     = -1;
-static int g_ggml_exfold_cal_active = -1;
+static int g_ggml_exfold_active      = -1;
+static int g_ggml_exfold_cal_active  = -1;
+static int g_ggml_exfold_base_active = -1;
+
+static constexpr int kBaseMaxNt = 16;
+static int   g_base_probs_E  = 0;
+static int   g_base_probs_nt = 0;
+static float g_base_probs[kBaseMaxNt * kMaxExperts];
 
 int ggml_exfold_is_enabled(void) {
     int v = g_ggml_exfold_active;
@@ -443,7 +615,59 @@ int ggml_exfold_cal_enabled(void) {
     return v;
 }
 
+int ggml_exfold_base_enabled(void) {
+    int v = g_ggml_exfold_base_active;
+    if (v < 0) {
+        const ExfoldRuntime & rt = get_rt();
+        v = (rt.active && rt.base_mode > 0 && rt.d_tg > 0) ? 1 : 0;
+        g_ggml_exfold_base_active = v;
+    }
+    return v;
+}
+
+void ggml_exfold_capture_probs(const struct ggml_tensor * probs) {
+    if (!probs || probs->type != GGML_TYPE_F32 || !probs->data) return;
+    const int E  = (int)probs->ne[0];
+    const int nt = (int)probs->ne[1];
+    if (E <= 1 || E > kMaxExperts || nt < 2 || nt > kBaseMaxNt) {
+        g_base_probs_E  = 0;
+        g_base_probs_nt = 0;
+        return;
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float * row = (const float *)((const char *)probs->data + (size_t)t * probs->nb[1]);
+        std::memcpy(g_base_probs + (size_t)t * (size_t)E, row, (size_t)E * sizeof(float));
+    }
+    g_base_probs_E  = E;
+    g_base_probs_nt = nt;
+}
+
+void ggml_exfold_capture_logits(const struct ggml_tensor * logits) {
+    if (!logits || logits->type != GGML_TYPE_F32 || !logits->data) return;
+    const int E  = (int)logits->ne[0];
+    const int nt = (int)logits->ne[1];
+    if (E <= 1 || E > kMaxExperts || nt < 2 || nt > kBaseMaxNt) {
+        g_base_probs_E  = 0;
+        g_base_probs_nt = 0;
+        return;
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float * row = (const float *)((const char *)logits->data + (size_t)t * logits->nb[1]);
+        float max_l = row[0];
+        for (int e = 1; e < E; ++e) {
+            if (row[e] > max_l) max_l = row[e];
+        }
+        float * dst = g_base_probs + (size_t)t * (size_t)E;
+        for (int e = 0; e < E; ++e) {
+            dst[e] = std::exp(row[e] - max_l);
+        }
+    }
+    g_base_probs_E  = E;
+    g_base_probs_nt = nt;
+}
+
 void ggml_exfold_apply(const struct ggml_tensor * up_exps,
+                       const struct ggml_tensor * cur_z,
                        struct ggml_tensor       * ids,
                        struct ggml_tensor       * weights) {
     ExfoldRuntime & rt = get_rt();
@@ -453,7 +677,8 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
     if (layer_id < rt.min_layer || layer_id > rt.max_layer || layer_id >= rt.n_layers) return;
 
     const int E = (int)up_exps->ne[2];
-    if (E != rt.n_expert || E > kMaxExperts) return;
+    if (E <= 1 || E > kMaxExperts) return;
+    if (rt.has_table && E != rt.n_expert) return;
 
     if (ids->type != GGML_TYPE_I32 || weights->type != GGML_TYPE_F32) return;
     const int K  = (int)ids->ne[0];
@@ -462,6 +687,244 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
     if (weights->ne[0] != 1 || weights->ne[1] != K || weights->ne[2] != nt) return;
 
     const bool is_pp = (nt > 16);
+
+    // ========================================================================
+    // BASE path (arXiv:2609.36222v1): TG batched verify (2 <= nt <= 16)
+    //   1. Score each active expert by D_u = sum_{t, u in R_t} decay_t * w_{t,u}^2 * e_hat_u(z_t)
+    //      where Full BASE uses e_hat_u(z_t) = exp(a_u^T z_bar_t + b_u), or static h_u^2 fallback
+    //   2. Keep top-M = D_TG experts (optionally locking token 0's K experts first)
+    //   3. Backfill omitted slots from remaining active-set experts ranked by original
+    //      router prob, weighted by prob / orig_topK_denom (zero extra expert fetches!)
+    // ========================================================================
+    if (!is_pp && rt.base_mode > 0 && nt >= 2 && rt.d_tg > 0 && rt.d_tg < E) {
+        const int M = rt.d_tg;
+
+        int32_t orig_id[kBaseMaxNt][kMaxK];
+        float   orig_w[kBaseMaxNt][kMaxK];
+        uint8_t cur_uniq[kMaxExperts];
+        std::memset(cur_uniq, 0, (size_t)E);
+
+        int n_orig_uniq = 0;
+        for (int t = 0; t < nt; ++t) {
+            const char * id_row = (const char *)ids->data + (size_t)t * ids->nb[1];
+            const char * w_row  = (const char *)weights->data + (size_t)t * weights->nb[2];
+            for (int j = 0; j < K; ++j) {
+                int32_t e = *(const int32_t *)(id_row + (size_t)j * ids->nb[0]);
+                float   w = *(const float   *)(w_row  + (size_t)j * weights->nb[1]);
+                orig_id[t][j] = e;
+                orig_w[t][j]  = w;
+                if (e >= 0 && e < E && !cur_uniq[e]) {
+                    cur_uniq[e] = 1;
+                    ++n_orig_uniq;
+                }
+            }
+        }
+
+        if (n_orig_uniq <= M) {
+            if (rt.stats) {
+                ++rt.stat_calls;
+                rt.stat_orig_uniq += n_orig_uniq;
+                rt.stat_new_uniq  += n_orig_uniq;
+            }
+            return; // Already within budget M: 100% exact!
+        }
+
+        uint8_t in_pool[kMaxExperts];
+        int     pool_list[kMaxExperts];
+        int     n_pool = 0;
+        std::memset(in_pool, 0, (size_t)E);
+
+        if (rt.exact_t0) {
+            for (int j = 0; j < K && n_pool < M; ++j) {
+                int e = orig_id[0][j];
+                if (e >= 0 && e < E && !in_pool[e]) {
+                    in_pool[e] = 1;
+                    pool_list[n_pool++] = e;
+                }
+            }
+        }
+
+        float score[kMaxExperts];
+        std::memset(score, 0, (size_t)E * sizeof(float));
+
+        const bool use_full_pred =
+            (rt.has_base_pred && cur_z && cur_z->type == GGML_TYPE_F32 &&
+             (int)cur_z->ne[0] == rt.base_n_embd &&
+             layer_id < rt.base_n_layers && E == rt.base_n_expert);
+
+        if (use_full_pred) {
+            const int d = rt.base_n_embd;
+            const ggml_fp16_t * a_layer = rt.base_a_f16.data() + (size_t)layer_id * (size_t)E * (size_t)d;
+            const float       * b_layer = rt.base_b_f32.data() + (size_t)layer_id * (size_t)E;
+            float z_bar[kMaxEmbd];
+            float decay = 1.0f;
+            for (int t = 0; t < nt; ++t) {
+                const float * z_row = get_z_row(cur_z, t, nt);
+                bool has_z = false;
+                if (z_row) {
+                    const float nrm2 = dot_f32_avx2(z_row, z_row, d);
+                    const float inv  = 1.0f / std::sqrt(nrm2 + 1e-12f);
+                    for (int k = 0; k < d; ++k) z_bar[k] = z_row[k] * inv;
+                    has_z = true;
+                }
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = orig_id[t][j];
+                    if (e < 0 || e >= E || in_pool[e]) continue;
+                    const float w = orig_w[t][j];
+                    float s_hat = b_layer[e];
+                    if (has_z) {
+                        s_hat += dot_f16_f32_avx2(a_layer + (size_t)e * (size_t)d, z_bar, d);
+                    }
+                    if (s_hat >  20.0f) s_hat =  20.0f;
+                    if (s_hat < -20.0f) s_hat = -20.0f;
+                    const float e_hat = std::exp(s_hat);
+                    score[e] += decay * (w * w) * e_hat;
+                }
+                decay *= rt.base_decay;
+            }
+        } else {
+            const float * h_vec = rt.has_table ? (rt.h_norm.data() + (size_t)layer_id * (size_t)E) : nullptr;
+            float decay = 1.0f;
+            for (int t = 0; t < nt; ++t) {
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = orig_id[t][j];
+                    if (e < 0 || e >= E || in_pool[e]) continue;
+                    const float h = h_vec ? h_vec[e] : 1.0f;
+                    const float wh = orig_w[t][j] * h;
+                    score[e] += decay * (wh * wh);
+                }
+                decay *= rt.base_decay;
+            }
+        }
+
+        int active_list[kMaxExperts];
+        int n_act = 0;
+        for (int e = 0; e < E; ++e) {
+            if (cur_uniq[e] && !in_pool[e]) active_list[n_act++] = e;
+        }
+        const int need = std::min(M - n_pool, n_act);
+        if (need > 0) {
+            std::partial_sort(active_list, active_list + need, active_list + n_act,
+                [&](int a, int b) { return score[a] > score[b]; });
+            for (int idx = 0; idx < need; ++idx) {
+                int e = active_list[idx];
+                in_pool[e] = 1;
+                pool_list[n_pool++] = e;
+            }
+        }
+
+        const bool have_probs = (rt.base_fill > 0 && g_base_probs_E == E && g_base_probs_nt == nt);
+        int64_t n_bf = 0, n_dr = 0;
+
+        for (int t = 0; t < nt; ++t) {
+            char * id_row = (char *)ids->data + (size_t)t * ids->nb[1];
+            char * w_row  = (char *)weights->data + (size_t)t * weights->nb[2];
+
+            int   miss_slots[kMaxK];
+            int   n_miss = 0;
+            uint8_t used_tok[kMaxExperts];
+            bool init_used = false;
+
+            for (int j = 0; j < K; ++j) {
+                int e = orig_id[t][j];
+                if (e >= 0 && e < E && !in_pool[e]) {
+                    miss_slots[n_miss++] = j;
+                }
+            }
+            if (n_miss == 0) continue; // All K routes already in active set A_l!
+
+            // Compute original top-K normalization denominator from captured full router probs
+            bool can_backfill = false;
+            float denom = 0.0f;
+            const float * p_row = nullptr;
+            if (have_probs) {
+                p_row = g_base_probs + (size_t)t * (size_t)E;
+                for (int j = 0; j < K; ++j) {
+                    int e = orig_id[t][j];
+                    if (e >= 0 && e < E) denom += p_row[e];
+                }
+                // Sanity-verify captured probs match orig_w (handles any non-softmax gating safely)
+                int e0 = orig_id[t][0];
+                if (denom > 1e-12f && e0 >= 0 && e0 < E &&
+                    std::fabs(p_row[e0] / denom - orig_w[t][0]) < 1e-2f) {
+                    can_backfill = true;
+                }
+            }
+
+            if (can_backfill) {
+                if (!init_used) {
+                    std::memset(used_tok, 0, (size_t)E);
+                    for (int j = 0; j < K; ++j) {
+                        int e = orig_id[t][j];
+                        if (e >= 0 && e < E && in_pool[e]) used_tok[e] = 1;
+                    }
+                    init_used = true;
+                }
+                // Rank unused experts in A_l by token t's original router probability p_row[v]
+                int cand[kMaxExperts];
+                int n_cand = 0;
+                for (int pi = 0; pi < n_pool; ++pi) {
+                    int v = pool_list[pi];
+                    if (!used_tok[v]) cand[n_cand++] = v;
+                }
+                const int fill_n = std::min(n_miss, n_cand);
+                if (fill_n > 0) {
+                    std::partial_sort(cand, cand + fill_n, cand + n_cand,
+                        [&](int a, int b) { return p_row[a] > p_row[b]; });
+                }
+                const float inv_denom = 1.0f / denom;
+                for (int mi = 0; mi < n_miss; ++mi) {
+                    const int slot = miss_slots[mi];
+                    const int orig_e = orig_id[t][slot];
+                    bool accept_bf = (mi < fill_n);
+                    if (accept_bf && rt.base_fill_thresh > 0.0f && orig_e >= 0 && orig_e < E) {
+                        if (p_row[cand[mi]] < rt.base_fill_thresh * p_row[orig_e]) {
+                            accept_bf = false;
+                        }
+                    }
+                    if (accept_bf) {
+                        const int v = cand[mi];
+                        *(int32_t *)(id_row + (size_t)slot * ids->nb[0])    = v;
+                        *(float   *)(w_row  + (size_t)slot * weights->nb[1]) = p_row[v] * inv_denom;
+                        ++n_bf;
+                    } else {
+                        *(int32_t *)(id_row + (size_t)slot * ids->nb[0])    = -1;
+                        *(float   *)(w_row  + (size_t)slot * weights->nb[1]) = 0.0f;
+                        ++n_dr;
+                    }
+                }
+            } else {
+                for (int mi = 0; mi < n_miss; ++mi) {
+                    const int slot = miss_slots[mi];
+                    *(int32_t *)(id_row + (size_t)slot * ids->nb[0])    = -1;
+                    *(float   *)(w_row  + (size_t)slot * weights->nb[1]) = 0.0f;
+                    ++n_dr;
+                }
+            }
+        }
+
+        if (rt.stats) {
+            ++rt.stat_calls;
+            rt.stat_orig_uniq += n_orig_uniq;
+            rt.stat_new_uniq  += n_pool;
+            rt.stat_remapped  += n_bf;
+            rt.stat_dropped   += n_dr;
+            if ((rt.stat_calls % 2000) == 0) {
+                fprintf(stderr,
+                        "exfold[%s]: calls=%lld uniq=%.2f->%.2f (-%.1f%%) backfill=%lld drop=%lld\n",
+                        use_full_pred ? "BASE-Full" : "BASE-Lite",
+                        (long long)rt.stat_calls,
+                        (double)rt.stat_orig_uniq / rt.stat_calls,
+                        (double)rt.stat_new_uniq  / rt.stat_calls,
+                        100.0 * (1.0 - (double)rt.stat_new_uniq / (rt.stat_orig_uniq > 0 ? (double)rt.stat_orig_uniq : 1.0)),
+                        (long long)rt.stat_remapped, (long long)rt.stat_dropped);
+            }
+        }
+        return;
+    }
+
+    if (!rt.has_table) return;
+
     const int  P     = is_pp ? rt.p_pp : rt.p_tg;
     const int  D     = is_pp ? rt.d_pp : (nt >= 2 ? rt.d_tg : 0);
     if ((P <= 0 || P >= K) && (D <= 0 || D >= E)) return;
@@ -883,6 +1346,476 @@ void ggml_exfold_cal_observe(const struct ggml_tensor * mmad_tensor, int ith, in
             cl.U[idx]   += o.wu;
             cl.V[idx]   += o.wv;
             cl.cnt[idx] += 1u;
+        }
+    }
+}
+
+} // extern "C"
+
+// ============================================================================
+// Full BASE (PCA-128 Ridge) Two-Pass Streaming Calibrator
+//   Pass 1 (GGML_BASE_CAL_PCA_OUT):   accumulates per-layer z_bar covariance -> BCOV
+//   Pass 2 (GGML_BASE_CAL_PCA_IN + GGML_BASE_CAL_STATS_OUT):
+//          projects z_bar -> p = U_l (z_bar - mu_l) in R^r and accumulates
+//          per-(layer, expert) ridge sufficient stats for log(||E_u(z)||_2^2) -> BSTA
+// ============================================================================
+namespace {
+
+struct BaseCovFileHeader {
+    char     magic[4];   // "BCOV"
+    uint32_t version;    // 1
+    uint32_t n_layers;
+    uint32_t n_embd;
+    uint64_t n_tokens;
+    uint32_t reserved[2];
+};
+
+struct BasePcaFileHeader {
+    char     magic[4];   // "BPCA"
+    uint32_t version;    // 1
+    uint32_t n_layers;
+    uint32_t n_embd;
+    uint32_t rank;
+    uint32_t reserved;
+};
+
+struct BaseStatsFileHeader {
+    char     magic[4];   // "BSTA"
+    uint32_t version;    // 1
+    uint32_t n_layers;
+    uint32_t n_expert;
+    uint32_t rank;
+    uint32_t reserved;
+    uint64_t n_tokens;
+};
+
+struct BaseCovLayer {
+    bool                 allocated = false;
+    uint64_t             n_tok     = 0;
+    std::vector<double>  sum_z; // [d]
+    std::vector<float>   cov;   // [d * d], upper triangle populated during run
+};
+
+struct BaseStatLayer {
+    bool                  allocated = false;
+    std::mutex            mtx[16]; // sharded by (e & 15)
+    std::vector<uint64_t> cnt;     // [E]
+    std::vector<double>   sum_y;   // [E]
+    std::vector<double>   sum_y2;  // [E]
+    std::vector<double>   sum_e;   // [E]  (true ||E_u(z)||_2^2 for bias check)
+    std::vector<double>   sum_p;   // [E * r]
+    std::vector<double>   sum_py;  // [E * r]
+    std::vector<float>    G;       // [E * r * r], upper triangle populated during run
+};
+
+struct BaseCalibrator {
+    bool        initialized = false;
+    int         mode        = 0; // 0=off, 1=PCA cov, 2=PCA-projected ridge stats
+    int         max_layer   = 39;
+    int         n_layers    = 0;
+    int         n_expert    = 0;
+    int         n_embd      = 0;
+    int         rank        = 0;
+    std::string out_path;
+
+    // Pass 2 loaded PCA basis: mu[L * d], U[L * r * d]
+    std::vector<float> pca_mu;
+    std::vector<float> pca_U;
+
+    // Current ubatch scratch (filled in on_input_prep / on_input_work, read in on_output)
+    int cur_layer = -1;
+    int cur_nt    = 0;
+    int cur_d     = 0;
+    std::vector<float> z_bar_buf; // [cur_nt * cur_d]
+    std::vector<float> p_buf;     // [cur_nt * rank]
+
+    std::atomic<uint64_t> n_tokens_layer0{0};
+    BaseCovLayer  cov_layers[kMaxLayers];
+    BaseStatLayer stat_layers[kMaxLayers];
+
+    void init_once() {
+        if (initialized) return;
+        initialized = true;
+
+        const char * ml = std::getenv("GGML_BASE_CAL_MAX_LAYER");
+        if (ml && ml[0] != '\0') max_layer = std::atoi(ml);
+
+        const char * pca_out   = std::getenv("GGML_BASE_CAL_PCA_OUT");
+        const char * pca_in    = std::getenv("GGML_BASE_CAL_PCA_IN");
+        const char * stats_out = std::getenv("GGML_BASE_CAL_STATS_OUT");
+
+        if (pca_in && pca_in[0] != '\0' && stats_out && stats_out[0] != '\0') {
+            FILE * f = std::fopen(pca_in, "rb");
+            if (!f) {
+                fprintf(stderr, "base-cal: ERROR failed to open PCA basis '%s'\n", pca_in);
+                return;
+            }
+            BasePcaFileHeader ph{};
+            if (std::fread(&ph, sizeof(ph), 1, f) != 1 ||
+                std::memcmp(ph.magic, "BPCA", 4) != 0 || ph.version != 1 ||
+                ph.n_layers == 0 || ph.n_layers > (uint32_t)kMaxLayers ||
+                ph.n_embd == 0 || ph.n_embd > (uint32_t)kMaxEmbd ||
+                ph.rank == 0 || ph.rank > 512) {
+                fprintf(stderr, "base-cal: ERROR invalid PCA basis header in '%s'\n", pca_in);
+                std::fclose(f);
+                return;
+            }
+            n_layers = (int)ph.n_layers;
+            n_embd   = (int)ph.n_embd;
+            rank     = (int)ph.rank;
+            pca_mu.resize((size_t)n_layers * (size_t)n_embd);
+            pca_U.resize((size_t)n_layers * (size_t)rank * (size_t)n_embd);
+            bool ok = true;
+            for (int l = 0; l < n_layers; ++l) {
+                if (std::fread(pca_mu.data() + (size_t)l * n_embd, sizeof(float), (size_t)n_embd, f) != (size_t)n_embd ||
+                    std::fread(pca_U.data()  + (size_t)l * rank * n_embd, sizeof(float), (size_t)rank * n_embd, f) != (size_t)rank * n_embd) {
+                    ok = false;
+                    break;
+                }
+            }
+            std::fclose(f);
+            if (!ok) {
+                fprintf(stderr, "base-cal: ERROR truncated PCA basis '%s'\n", pca_in);
+                pca_mu.clear();
+                pca_U.clear();
+                return;
+            }
+            out_path = stats_out;
+            mode     = 2;
+            std::atexit([]() { save_atexit(); });
+            fprintf(stderr, "base-cal[Pass2]: loaded PCA '%s' (%d layers x %d embd -> rank %d) | writing ridge stats -> '%s'\n",
+                    pca_in, n_layers, n_embd, rank, out_path.c_str());
+            return;
+        }
+
+        if (pca_out && pca_out[0] != '\0') {
+            out_path = pca_out;
+            mode     = 1;
+            std::atexit([]() { save_atexit(); });
+            fprintf(stderr, "base-cal[Pass1]: recording normalized MoE input covariance -> '%s' (layers 0..%d)\n",
+                    out_path.c_str(), max_layer);
+        }
+    }
+
+    static void save_atexit();
+};
+
+static BaseCalibrator g_bcal;
+static std::once_flag g_bcal_once;
+
+static inline BaseCalibrator & get_bcal() {
+    std::call_once(g_bcal_once, []() { g_bcal.init_once(); });
+    return g_bcal;
+}
+
+void BaseCalibrator::save_atexit() {
+    if (g_bcal.mode == 1) {
+        if (g_bcal.n_layers <= 0 || g_bcal.n_embd <= 0) return;
+        FILE * f = std::fopen(g_bcal.out_path.c_str(), "wb");
+        if (!f) {
+            fprintf(stderr, "base-cal[Pass1]: ERROR failed to open '%s'\n", g_bcal.out_path.c_str());
+            return;
+        }
+        const int L = g_bcal.n_layers;
+        const int d = g_bcal.n_embd;
+        BaseCovFileHeader hdr{};
+        std::memcpy(hdr.magic, "BCOV", 4);
+        hdr.version  = 1;
+        hdr.n_layers = (uint32_t)L;
+        hdr.n_embd   = (uint32_t)d;
+        hdr.n_tokens = g_bcal.n_tokens_layer0.load(std::memory_order_relaxed);
+        std::fwrite(&hdr, sizeof(hdr), 1, f);
+
+        std::vector<double> zero_z((size_t)d, 0.0);
+        std::vector<float>  zero_c((size_t)d * (size_t)d, 0.0f);
+        for (int l = 0; l < L; ++l) {
+            BaseCovLayer & cl = g_bcal.cov_layers[l];
+            if (cl.allocated) {
+                for (int i = 0; i < d; ++i) {
+                    for (int j = i + 1; j < d; ++j) {
+                        cl.cov[(size_t)j * d + i] = cl.cov[(size_t)i * d + j];
+                    }
+                }
+                std::fwrite(&cl.n_tok, sizeof(uint64_t), 1, f);
+                std::fwrite(cl.sum_z.data(), sizeof(double), (size_t)d, f);
+                std::fwrite(cl.cov.data(),   sizeof(float),  (size_t)d * (size_t)d, f);
+            } else {
+                uint64_t z0 = 0;
+                std::fwrite(&z0, sizeof(uint64_t), 1, f);
+                std::fwrite(zero_z.data(), sizeof(double), (size_t)d, f);
+                std::fwrite(zero_c.data(), sizeof(float),  (size_t)d * (size_t)d, f);
+            }
+        }
+        std::fclose(f);
+        fprintf(stderr, "base-cal[Pass1]: saved '%s' (%d layers x %d embd, tokens=%llu)\n",
+                g_bcal.out_path.c_str(), L, d, (unsigned long long)hdr.n_tokens);
+        return;
+    }
+
+    if (g_bcal.mode == 2) {
+        if (g_bcal.n_layers <= 0 || g_bcal.n_expert <= 0 || g_bcal.rank <= 0) return;
+        FILE * f = std::fopen(g_bcal.out_path.c_str(), "wb");
+        if (!f) {
+            fprintf(stderr, "base-cal[Pass2]: ERROR failed to open '%s'\n", g_bcal.out_path.c_str());
+            return;
+        }
+        const int L = g_bcal.n_layers;
+        const int E = g_bcal.n_expert;
+        const int r = g_bcal.rank;
+        BaseStatsFileHeader hdr{};
+        std::memcpy(hdr.magic, "BSTA", 4);
+        hdr.version  = 1;
+        hdr.n_layers = (uint32_t)L;
+        hdr.n_expert = (uint32_t)E;
+        hdr.rank     = (uint32_t)r;
+        hdr.n_tokens = g_bcal.n_tokens_layer0.load(std::memory_order_relaxed);
+        std::fwrite(&hdr, sizeof(hdr), 1, f);
+
+        const size_t rr = (size_t)r * (size_t)r;
+        uint64_t min_cnt = UINT64_MAX, max_cnt = 0, sum_cnt = 0;
+        for (int l = 0; l < L; ++l) {
+            BaseStatLayer & sl = g_bcal.stat_layers[l];
+            if (!sl.allocated) {
+                sl.cnt.assign((size_t)E, 0u);
+                sl.sum_y.assign((size_t)E, 0.0);
+                sl.sum_y2.assign((size_t)E, 0.0);
+                sl.sum_e.assign((size_t)E, 0.0);
+                sl.sum_p.assign((size_t)E * (size_t)r, 0.0);
+                sl.sum_py.assign((size_t)E * (size_t)r, 0.0);
+                sl.G.assign((size_t)E * rr, 0.0f);
+            } else {
+                for (int e = 0; e < E; ++e) {
+                    if (sl.cnt[e] < min_cnt) min_cnt = sl.cnt[e];
+                    if (sl.cnt[e] > max_cnt) max_cnt = sl.cnt[e];
+                    sum_cnt += sl.cnt[e];
+                    float * Ge = sl.G.data() + (size_t)e * rr;
+                    for (int i = 0; i < r; ++i) {
+                        for (int j = i + 1; j < r; ++j) {
+                            Ge[(size_t)j * r + i] = Ge[(size_t)i * r + j];
+                        }
+                    }
+                }
+            }
+            std::fwrite(sl.cnt.data(),    sizeof(uint64_t), (size_t)E, f);
+            std::fwrite(sl.sum_y.data(),  sizeof(double),   (size_t)E, f);
+            std::fwrite(sl.sum_y2.data(), sizeof(double),   (size_t)E, f);
+            std::fwrite(sl.sum_e.data(),  sizeof(double),   (size_t)E, f);
+            std::fwrite(sl.sum_p.data(),  sizeof(double),   (size_t)E * (size_t)r, f);
+            std::fwrite(sl.sum_py.data(), sizeof(double),   (size_t)E * (size_t)r, f);
+            std::fwrite(sl.G.data(),      sizeof(float),    (size_t)E * rr, f);
+        }
+        std::fclose(f);
+        fprintf(stderr, "base-cal[Pass2]: saved '%s' (%d layers x %d experts x rank %d, tokens=%llu | expert cnt min=%llu avg=%.1f max=%llu)\n",
+                g_bcal.out_path.c_str(), L, E, r, (unsigned long long)hdr.n_tokens,
+                (unsigned long long)(min_cnt == UINT64_MAX ? 0 : min_cnt),
+                (double)sum_cnt / (double)(L * E),
+                (unsigned long long)max_cnt);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+static int g_ggml_base_cal_active = -1;
+
+int ggml_base_cal_enabled(void) {
+    int v = g_ggml_base_cal_active;
+    if (v < 0) {
+        v = (get_bcal().mode > 0) ? 1 : 0;
+        g_ggml_base_cal_active = v;
+    }
+    return v;
+}
+
+void ggml_base_cal_on_input_prep(const struct ggml_tensor * up_exps,
+                                 const struct ggml_tensor * cur_z) {
+    BaseCalibrator & bc = get_bcal();
+    bc.cur_layer = -1;
+    bc.cur_nt    = 0;
+    if (bc.mode <= 0 || !up_exps || !cur_z || cur_z->type != GGML_TYPE_F32 || !cur_z->data) return;
+
+    const int layer_id = parse_blk_layer_id(up_exps->name);
+    if (layer_id < 0 || layer_id > bc.max_layer || layer_id >= kMaxLayers) return;
+
+    const int d  = (int)cur_z->ne[0];
+    const int nt = (cur_z->ne[2] > 1) ? (int)cur_z->ne[2] : (int)cur_z->ne[1];
+    if (d <= 0 || d > kMaxEmbd || nt <= 0) return;
+
+    if (bc.mode == 2 && (layer_id >= bc.n_layers || d != bc.n_embd)) return;
+
+    if (bc.mode == 1) {
+        if (bc.n_embd == 0) bc.n_embd = d;
+        if (d != bc.n_embd) return;
+        if (layer_id + 1 > bc.n_layers) bc.n_layers = layer_id + 1;
+        BaseCovLayer & cl = bc.cov_layers[layer_id];
+        if (!cl.allocated) {
+            cl.sum_z.assign((size_t)d, 0.0);
+            cl.cov.assign((size_t)d * (size_t)d, 0.0f);
+            cl.allocated = true;
+        }
+        cl.n_tok += (uint64_t)nt;
+    } else if (bc.mode == 2) {
+        const int E = (int)up_exps->ne[2];
+        if (E <= 1 || E > kMaxExperts) return;
+        if (bc.n_expert == 0) bc.n_expert = E;
+        if (E != bc.n_expert) return;
+        BaseStatLayer & sl = bc.stat_layers[layer_id];
+        if (!sl.allocated) {
+            const int r = bc.rank;
+            sl.cnt.assign((size_t)E, 0u);
+            sl.sum_y.assign((size_t)E, 0.0);
+            sl.sum_y2.assign((size_t)E, 0.0);
+            sl.sum_e.assign((size_t)E, 0.0);
+            sl.sum_p.assign((size_t)E * (size_t)r, 0.0);
+            sl.sum_py.assign((size_t)E * (size_t)r, 0.0);
+            sl.G.assign((size_t)E * (size_t)r * (size_t)r, 0.0f);
+            sl.allocated = true;
+        }
+        if (bc.p_buf.size() < (size_t)nt * (size_t)bc.rank) {
+            bc.p_buf.resize((size_t)nt * (size_t)bc.rank);
+        }
+    }
+
+    if (bc.z_bar_buf.size() < (size_t)nt * (size_t)d) {
+        bc.z_bar_buf.resize((size_t)nt * (size_t)d);
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float * z_row = get_z_row(cur_z, t, nt);
+        float * dst = bc.z_bar_buf.data() + (size_t)t * (size_t)d;
+        if (!z_row) {
+            std::memset(dst, 0, (size_t)d * sizeof(float));
+            continue;
+        }
+        const float nrm2 = dot_f32_avx2(z_row, z_row, d);
+        const float inv  = 1.0f / std::sqrt(nrm2 + 1e-12f);
+        for (int k = 0; k < d; ++k) dst[k] = z_row[k] * inv;
+    }
+
+    if (layer_id == 0) {
+        bc.n_tokens_layer0.fetch_add((uint64_t)nt, std::memory_order_relaxed);
+    }
+    bc.cur_layer = layer_id;
+    bc.cur_nt    = nt;
+    bc.cur_d     = d;
+}
+
+void ggml_base_cal_on_input_work(const struct ggml_tensor * up_exps, int ith, int nth) {
+    (void)up_exps;
+    BaseCalibrator & bc = get_bcal();
+    if (bc.mode <= 0 || bc.cur_layer < 0 || bc.cur_nt <= 0) return;
+
+    const int l  = bc.cur_layer;
+    const int nt = bc.cur_nt;
+    const int d  = bc.cur_d;
+
+    if (bc.mode == 1) {
+        BaseCovLayer & cl = bc.cov_layers[l];
+        if (!cl.allocated) return;
+        for (int i = ith; i < d; i += nth) {
+            double si = 0.0;
+            float * row_cov = cl.cov.data() + (size_t)i * (size_t)d;
+            for (int t = 0; t < nt; ++t) {
+                const float * zt = bc.z_bar_buf.data() + (size_t)t * (size_t)d;
+                const float zi = zt[i];
+                si += (double)zi;
+                saxpy_f32_avx2(row_cov + i, zt + i, zi, d - i);
+            }
+            cl.sum_z[i] += si;
+        }
+        return;
+    }
+
+    if (bc.mode == 2) {
+        const int r = bc.rank;
+        const float * mu_l = bc.pca_mu.data() + (size_t)l * (size_t)d;
+        const float * U_l  = bc.pca_U.data()  + (size_t)l * (size_t)r * (size_t)d;
+        float zc[kMaxEmbd];
+        for (int t = ith; t < nt; t += nth) {
+            const float * zt = bc.z_bar_buf.data() + (size_t)t * (size_t)d;
+            for (int k = 0; k < d; ++k) zc[k] = zt[k] - mu_l[k];
+            float * pt = bc.p_buf.data() + (size_t)t * (size_t)r;
+            for (int c = 0; c < r; ++c) {
+                pt[c] = dot_f32_avx2(U_l + (size_t)c * (size_t)d, zc, d);
+            }
+        }
+    }
+}
+
+void ggml_base_cal_on_output(const struct ggml_tensor * mmad_tensor, int ith, int nth) {
+    BaseCalibrator & bc = get_bcal();
+    if (bc.mode != 2 || bc.cur_layer < 0 || !mmad_tensor) return;
+
+    const struct ggml_tensor * down = mmad_tensor->src[0];
+    if (!down || down->op != GGML_OP_MUL_MAT_ID || down->type != GGML_TYPE_F32) return;
+    const struct ggml_tensor * down_exps = down->src[0];
+    const struct ggml_tensor * ids       = down->src[2];
+    if (!down_exps || !ids || ids->type != GGML_TYPE_I32) return;
+
+    const int layer_id = parse_blk_layer_id(down_exps->name);
+    if (layer_id != bc.cur_layer) return;
+
+    const int E      = (int)down_exps->ne[2];
+    const int n_embd = (int)down->ne[0];
+    const int K      = (int)down->ne[1];
+    const int nt     = (int)down->ne[2];
+    if (E != bc.n_expert || n_embd != bc.cur_d || nt != bc.cur_nt || K <= 0 || K > kMaxK) return;
+
+    BaseStatLayer & sl = bc.stat_layers[layer_id];
+    if (!sl.allocated) return;
+
+    const int r = bc.rank;
+    const size_t rr = (size_t)r * (size_t)r;
+
+    struct Obs {
+        int32_t e;
+        int32_t tok;
+        double  y;
+        double  e_true;
+    };
+    std::vector<Obs> local_obs;
+    local_obs.reserve((size_t)((nt + nth - 1) / nth) * (size_t)K);
+
+    for (int tok = ith; tok < nt; tok += nth) {
+        const char * id_row = (const char *)ids->data + (size_t)tok * ids->nb[1];
+        const char * d_tok  = (const char *)down->data + (size_t)tok * down->nb[2];
+        for (int j = 0; j < K; ++j) {
+            const int32_t e = *(const int32_t *)(id_row + (size_t)j * ids->nb[0]);
+            if (e < 0 || e >= E) continue;
+            const float * y_vec = (const float *)(d_tok + (size_t)j * down->nb[1]);
+            const double e_true = (double)dot_f32_avx2(y_vec, y_vec, n_embd);
+            const double y_log  = std::log(e_true + 1e-12);
+            local_obs.push_back({ e, tok, y_log, e_true });
+        }
+    }
+
+    // Group by shard (e & 15) to minimize mutex contention across threads
+    for (int shard = 0; shard < 16; ++shard) {
+        bool any = false;
+        for (const auto & o : local_obs) {
+            if ((o.e & 15) == shard) { any = true; break; }
+        }
+        if (!any) continue;
+        std::lock_guard<std::mutex> lk(sl.mtx[shard]);
+        for (const auto & o : local_obs) {
+            if ((o.e & 15) != shard) continue;
+            const int e = o.e;
+            const float * p = bc.p_buf.data() + (size_t)o.tok * (size_t)r;
+            sl.cnt[e]    += 1u;
+            sl.sum_y[e]  += o.y;
+            sl.sum_y2[e] += o.y * o.y;
+            sl.sum_e[e]  += o.e_true;
+            double * sp  = sl.sum_p.data()  + (size_t)e * (size_t)r;
+            double * spy = sl.sum_py.data() + (size_t)e * (size_t)r;
+            for (int k = 0; k < r; ++k) {
+                const double pk = (double)p[k];
+                sp[k]  += pk;
+                spy[k] += pk * o.y;
+            }
+            float * Ge = sl.G.data() + (size_t)e * rr;
+            for (int i = 0; i < r; ++i) {
+                saxpy_f32_avx2(Ge + (size_t)i * (size_t)r + i, p + i, p[i], r - i);
+            }
         }
     }
 }

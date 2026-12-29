@@ -30657,6 +30657,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                 if (ggml_exfold_cal_enabled()) {
                     ggml_exfold_cal_observe(tensor, params->ith, params->nth);
                 }
+                if (ggml_base_cal_enabled()) {
+                    ggml_base_cal_on_output(tensor, params->ith, params->nth);
+                }
                 iqk_mul_multi_add(tensor, params->ith, params->nth);
             } break;
         case GGML_OP_HADAMARD:
@@ -30897,9 +30900,17 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                             }
                         }
                         if (weights_node) {
-                            ggml_exfold_apply(tensor->src[0], (struct ggml_tensor *) ids, weights_node);
+                            ggml_exfold_apply(tensor->src[0], tensor->src[2], (struct ggml_tensor *) ids, weights_node);
                         }
                     }
+                    ggml_barrier(params->shared);
+                }
+                if (ggml_base_cal_enabled()) {
+                    if (params->ith == 0) {
+                        ggml_base_cal_on_input_prep(tensor->src[0], tensor->src[2]);
+                    }
+                    ggml_barrier(params->shared);
+                    ggml_base_cal_on_input_work(tensor->src[0], params->ith, params->nth);
                     ggml_barrier(params->shared);
                 }
 #ifdef _WIN32
@@ -31064,6 +31075,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     cgraph->nodes[i+0]->type == GGML_TYPE_F32  &&
                     cgraph->nodes[i+4]->type == GGML_TYPE_F32  &&
                     cgraph->nodes[i+3]->type == GGML_TYPE_I32) {
+                    if (params->ith == 0 && ggml_exfold_base_enabled()) {
+                        ggml_exfold_capture_logits(cgraph->nodes[i]);
+                    }
                     iqk_topk_moe(cgraph->nodes[i]->ne[0], cgraph->nodes[i+4]->ne[1], cgraph->nodes[i]->ne[1],
                             (const float *)cgraph->nodes[i]->data, (float *)cgraph->nodes[i+4]->data, (int32_t *)cgraph->nodes[i+3]->data,
                             params->ith, params->nth);
@@ -31158,6 +31172,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_ARGSORT:
             {
+                if (params->ith == 0 && ggml_exfold_base_enabled()) {
+                    ggml_exfold_capture_probs(tensor->src[0]);
+                }
                 if (false && i + 5 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_VIEW &&
                     cgraph->nodes[i+2]->op == GGML_OP_GET_ROWS &&
@@ -31172,6 +31189,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_ARGSORT_THRESH:
             {
+                if (params->ith == 0 && ggml_exfold_base_enabled()) {
+                    ggml_exfold_capture_probs(tensor->src[0]);
+                }
                 ggml_compute_forward_argsort_thresh(params, tensor);
             } break;
         case GGML_OP_GROUPED_TOPK:

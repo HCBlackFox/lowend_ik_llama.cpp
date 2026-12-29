@@ -28,9 +28,10 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
 
 ---
 
-### Experimental prompt approximation
+### Experimental approximations & research notes
 
-[RidgeFill calibration and local results](RIDGEFILL.md) cover a separate opt-in Qwen4Exp path. The initial split-16 maps failed a prefix recall check. Keep RidgeFill disabled for normal use.
+- [RidgeFill calibration and local results](RIDGEFILL.md) cover an opt-in Qwen4Exp prefill projection path (disabled by default; v2 fixes needle recall but shows `~10%` Top-1 flip / `+3–5%` ΔPPL).
+- [BASE (`arXiv:2609.36222v1`) & MoE exploration notes](BASE.md) cover our opt-in decode-only batch expert selector (`BASE-Lite` measured `+11.5%` TG at 100% Exact PP; Full BASE PCA-128 ridge calibrator & runtime wired, calibration in progress) plus archived negative/rejected results for 2-branch MTP trees (`TreeWY`) and `SPTS`. Keep both disabled for default lossless runs.
 
 ## Verified Benchmarks (Qwen4-35B-A3B `IQ3_XXS`)
 
