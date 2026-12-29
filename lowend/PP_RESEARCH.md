@@ -219,3 +219,49 @@ If 80% of baseline wall time scales with retained rows and selection plus gather
 5. **Gate correctness.** For exact candidates compare bit patterns of routed outputs, recurrent states, KV and full logits at multiple boundaries, including partial final batches and repeated runs. A greedy text match alone misses drift. For approximations use held-out full-vocabulary NLL or KL, exact-match QA, multilingual and Ukrainian prompts, runnable code tests, math and retrieval. Keep decode settings identical and include cases where salient tokens cross chunk boundaries. Select the fastest options on the measured quality–latency frontier.
 
 Use elapsed-time shares to set expectations. For example, if a kernel accounts for 30% of PP time and runs 25% faster, total throughput rises about 6.4% if everything else stays unchanged. No proposed kernel or scheduling speedup has been measured here.
+
+---
+
+## Post-`5c19b264` Zen 2 Profile, 2026 Literature Survey & Route A / Route B Sizing
+
+### 1. Measured 25-Graph Zen 2 Breakdown (`5c19b264` Clang 23.1.8 ThinLTO + PGO, `ub=512`, `DIO=1`)
+Averaged over 25 main PP graphs (`5× pp2k`, 2,405 tokens/request, `-t 8 -tb 8`, Ryzen 7 5700U):
+- **Baseline (`Y_CHUNK=auto(16)`, `WY_SPLIT=1`):** `5,367.8 ms/graph` (`84.27 t/s` 5-run mean, peak `90.98 t/s`).
+- **With `GGML_IQK_Y_CHUNK=32`:** `MUL_MAT[q5_k_r4]` dropped `587.96 → 547.07 ms` (`-7.0%`) and `MUL_MAT[q4_k_r4]` dropped `229.17 → 214.10 ms` (`-6.6%`) — **`-55.96 ms/graph` free 0-ULP speedup** (`0` extra RAM; wired into `lowend/run_laptop.ps1` in `08e853b8`).
+- **With `GGML_DN_WY_SPLIT=2` (rejected on `-t 8`):** `DELTA_NET` regressed `148.36 → 163.90 ms` (`+10.5%`), because `32 heads / 8 threads = 4 heads/thread` has no straggler imbalance. Keep `GGML_DN_WY_SPLIT=1` (auto).
+- **Top remaining lossless PP buckets (`total ≈ 5,312 ms/graph`):**
+  1. `MOE_FUSED_UP_GATE` (`n=40`): `1,823 ms` (`34.3%`)
+  2. `MUL_MAT[q5_k_r4 + q4_k_r4 + q6_k_r4]` (`n=80`): `851 ms` (`16.0%`)
+  3. **`FMA` (`325 ms`) + `MULTI_ADD_UNARY_SCALE` (`323 ms`) = `648 ms` (`12.2%`)** — Hyper-Connection elementwise ops stream the `16 MiB` `res_hc` tensor (`4 × 2048 × 512 × 4 B`, `4×` larger than Zen 2's 4 MiB CCX L3) over DDR4 190 times per ubatch.
+  4. `MUL_MAT[q8_0_r8]` (`n=241`): `463 ms` (`8.7%`)
+  5. `MUL_MAT[iq4_xs_r8]` (`n=30`): `461 ms` (`8.7%`)
+  6. `FLASH_ATTN_EXT` (`n=10`): `204 ms` (`3.8%`), `DELTA_NET` (`n=30`): `148 ms` (`2.8%`).
+
+### 2. Verified 2025–2026 Research Directions (Unseen PP & NVMe-Assisted Inference)
+
+#### Unseen-Prompt Prefill (PP)
+- **SSP: Self-Speculative Prefill** ([arXiv:2612.33266](https://arxiv.org/abs/2612.33266), Dec 2026) & **POP: Prefill-Only Pruning** ([arXiv:2602.03295](https://arxiv.org/abs/2602.03295), ACL 2026): POP omits deep layers exclusively during prefill (`up to 1.37×`). SSP adds verification-guided token-level routing (`construction → training-free verification → routing → fallback`), routing only high-error/salient tokens through full deep layers (`+7.47` pts over POP on LongBench/RepoBench, `1.25–1.34×` TTFT). Directly addresses open-loop `RidgeFill`'s needle recall failures.
+- **Where Prefill Expert Reduction Hurts MoE Models** ([arXiv:2610.22454](https://arxiv.org/abs/2610.22454), Oct 2026): Even at 50% experts on Qwen3-30B-A3B / DeepSeek-V2-Lite, almost all short-answer F1 loss comes from ~4% interface tokens (first 8–32 instruction tokens + last 2 chat-template tokens). Protecting both head and tail enables harsher middle-document expert pruning.
+- **ReBound** (Dec 2026, ICLR 2027 sub.): Training-free, readout-aware boundary token pruning for recurrent SSM prefill using the SSM's own selective gate/update energy (maps directly to Qwen4 DeltaNet's $\beta_t, g_t, \|u_t\|_2$).
+- **UniPrefill** ([arXiv:2605.06221](https://arxiv.org/abs/2605.06221), NeurIPS 2026): Architecture-agnostic block-wise dynamic token sparsification targeting hybrid linear/full-attention models (`up to 2.1×` TTFT).
+- **T-MAC** (EuroSys 2025), **FLUTE**, & **Tideway** ([arXiv:2611.14848](https://arxiv.org/abs/2611.14848), Nov 2026): Phase-aware separate PP/TG layouts on SSD + offline-restructured bitplane/nibble LUT weights for AVX2 `vpshufb` GEMM (0-ULP lossless).
+
+#### High-Reuse Decode & NVMe-Assisted Offloading (Reference)
+- **TurboDecode** ([arXiv:2612.43779](https://arxiv.org/abs/2612.43779), Dec 2026): Ultra-wide (`K ≤ 1,664`) lossless speculative verification specifically for **Qwen4-35B-A3B** using `COMPACTGDN` (same rank-1 post-projection principle as our `DeltaLog24`), `TC-GDN` chunk-end checkpoints (`B=64`), 4-subsystem Qwen4 rollback, and inter-step switching (which beat Q-FORK by ~8% on Qwen4's narrower drafter). Could turn high-reuse CPU coding decode (`18 t/s`) into wide-`K` prefill (`45–80 t/s`), especially if backed by a persistent NVMe repo/session suffix ring, while `DFlash2-8` offers `2.1×` over `MTP-4` on cold prompts.
+- **SPICE** ([arXiv:2608.21240](https://arxiv.org/abs/2608.21240), Aug 2026) + **MoE-SVD** (ICML 2025): Low-rank expert (LoRE) surrogates for cold/offloaded cache-miss experts (plugs into `QueryWorkingSetEx` in `ggml-moe-dio.cpp`).
+- **PagedMoE** ([arXiv:2611.03173](https://arxiv.org/abs/2611.03173)), **TF-Engram / SlackTier** (2026, SSD-backed n-gram PLE compaction), **SAM Decoding** (ACL 2025) / **SuffixDecoding** (NeurIPS 2025) / **ReSpec** (Nov 2025), and **FlatCake** ([arXiv:2610.38355](https://arxiv.org/abs/2610.38355)).
+
+### 3. Route A (100% Lossless PP) vs. Route B (Near-Lossless PP) Estimates & Exact Disk Sizing
+
+#### Exact Qwen4-35B-A3B Expert-Pack Byte Budget for Route A (Zero Extra Commit RAM)
+Measured directly from `qwen4_epack` (`262,144` R4 superblocks per MoE tensor; `block_iq3_s_r4_nib` = `544 B/block` = `136.0 MiB/tensor`; `20` dense `IQ4_XS_R8` tensors = `195.5 MiB`):
+- **HC `FMA + MULTI_ADD_UNARY_SCALE` L3 tiling/fusion:** `0 B` disk (`-300 to -420 ms/graph`, `+6–8.5%` PP).
+- **Dense `20× IQ4_XS_R8` → 0-ULP `Q8_0_R8` PP sidecar:** **`0.38 GiB`** (`391 MiB`) (`-140 to -185 ms/graph`).
+- **MoE `66× IQ3_S_R4` → 0-ULP `block_iq3_s_r4_nib` PP sidecar (DIO-streamed on PP only; compact `440 B` kept for TG):**
+  - Full 256 experts: **`8.77 GiB`** (`8,976 MiB`) — or `+1.68 GiB` delta if replacing `IQ3_S_R4` in-place (hurts TG DDR4 by `+23.6%`).
+  - Top-128 Zipfian hot experts (~92% hits): **`4.38 GiB`**
+  - Top-64 Zipfian hot experts (~80% hits): **`2.19 GiB`**
+- **Remaining `52` MoE `IQ3_XXS`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` tensors → 0-ULP nibble sidecar (if expanded to `544 B/block`):**
+  - Full 256 experts: **`6.91 GiB`** (`7,072 MiB`); Top-128: **`3.45 GiB`**; Top-64: **`1.73 GiB`**.
+- **Route A Total Expected Gain (Stacked):** **`1.20×–1.31×` (`+20–31%` 100% 0-ULP lossless PP → `95–110 t/s` comb., `112–125 t/s` warm)**.
+- **Route B Total Expected Gain (`B1` head+tail MoE reduction + `B2` SSP-routed `RidgeFill v2`):** **`1.55×–1.85×` (`125–155 t/s` comb., `150–175 t/s` warm)** on `≥ 1K` unseen prompts; **`1.85×–2.25×` (`150–185 t/s`)** when stacked with Route A.
