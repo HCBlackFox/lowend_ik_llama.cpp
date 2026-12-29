@@ -53,6 +53,17 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
 | Local v3 + HC Package 1 + DIO v3 | **`65.66–68.68`** | **`16.75–20.06`** | **`857.5 MiB`** |
 | HC Package 1 isolated (DIO off) | **`66.73`** (`+18.9%`) | **`18.49`** (`+21.4%`) | `852.3 MiB` |
 
+#### `5c19b264` (PP Pack 1+2 + `-Base`) Clang 23.1.8 (`llvm-mingw`) ThinLTO + PGO (`-t 8 -tb 8 -td 6 -c 4096`, non-elevated)
+| Mode | `pp2k` Cold / Warm (t/s) | `pp_code` / `qa2k` (t/s) | **Combined 4× PP (9,166 tok)** | `tg128_code` / `tg512_r2r` / `tg256_chat` (post-PP) | **Comb. 896-tok TG** | Peak Commit | `QA` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Default Lossless (`DIO=1`, `ub=512`)** | `72.91` / **`94.89`** | `71.44` / `75.61` | **`77.89 t/s`** | `18.34` / `18.77` / `16.92 t/s` | **`18.14 t/s`** | `834.6 MiB` | Pass |
+| Default Lossless (`DIO=0`, `-NoDio`) | `76.35` / `88.77` | `71.21` / `82.24` | `79.15 t/s` | `18.28` / `18.79` / `16.94 t/s` | `18.15 t/s` | `828.6 MiB` | Pass |
+| **`-Base` (Full PCA-128, `E_PP=0.85`, `DIO=1`)** | `88.52` / **`100.52`** | `86.44` / `88.06` | **`90.72 t/s`** | `19.18` / `18.57` / `16.96 t/s` | `18.16 t/s` | `875.3 MiB` | Pass |
+| **`-ExFold` (`P_PP=4`, `PP_PROTECT=16`, `DIO=1`)** | `82.51` / `94.56` | `80.80` / `89.68` | **`86.54 t/s`** | `21.34` / `21.00` / `18.77 t/s` | **`20.36 t/s`** | **`675.5 MiB`** | Pass |
+| **`-Fast` (`P_PP=3`, `PP_PROTECT=16`, `DIO=1`)** | `90.69` / **`103.75`** | `85.54` / `90.24` | **`92.27 t/s`** | **`21.60`** / **`22.16`** / **`21.71 t/s`** | **`21.95 t/s`** | **`678.5 MiB`** | Pass |
+
+- **Zen 2 `GGML_IQK_Y_CHUNK=32` (`lowend/run_laptop.ps1`):** Verified via 25-graph `GGML_PROFILE_OPS=1` (`-7.0%` on `MUL_MAT[q5_k_r4]`, `-6.6%` on `MUL_MAT[q4_k_r4]`, `-56 ms/graph`, 0-ULP bit-exact, 0 extra RAM; isolated sweep `79.03 → 85.13 t/s` combined PP). `GGML_DN_WY_SPLIT=1` (auto) is kept on `-t 8` since forcing `=2` regressed `DELTA_NET` by `+10.5%` when `32 % 8 == 0`.
+
 #### `e1563727` Clang 23.1.8 (`llvm-mingw`) ThinLTO + PGO (`-t 8 -tb 8 -td 6 -c 4096`, non-elevated user session)
 | Mode | `pp2k` Cold / Warm (t/s) | `pp_code` / `qa2k` (t/s) | **Combined 4× PP (9,165 tok)** | `tg128_code` / `tg512_r2r` / `tg256_chat` (post-PP) | Peak Commit | `QA` Needle |
 |---|---:|---:|---:|---:|---:|---|

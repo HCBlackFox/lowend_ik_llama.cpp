@@ -1,5 +1,6 @@
 #include "iqk_gemm_kquants.h"
 #include "iqk_mul_mat.h"
+#include <cstdlib>
 #include <cstring>
 
 #ifdef IQK_IMPLEMENT
