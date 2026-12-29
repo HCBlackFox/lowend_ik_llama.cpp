@@ -1,64 +1,70 @@
 # BASE (Batch-Aware Selection of Experts, `arXiv:2609.36222v1`) & MoE Exploration Notes
 
-Opt-in decode-only (`2 <= nt <= 16` MTP verify wave) MoE expert-budget selector with **100% Exact Prefill**, implemented in [`ggml/src/ggml-exfold.h`](../ggml/src/ggml-exfold.h), [`ggml/src/ggml-exfold.cpp`](../ggml/src/ggml-exfold.cpp), and [`ggml/src/ggml.c`](../ggml/src/ggml.c). Disabled by default (`GGML_EXFOLD_BASE=0`).
+Opt-in **Full BASE (PCA-128 Ridge)** + **Adaptive Energy-Floor BASE (TG & PP)** implemented in [`ggml/src/ggml-exfold.h`](../ggml/src/ggml-exfold.h), [`ggml/src/ggml-exfold.cpp`](../ggml/src/ggml-exfold.cpp), and [`ggml/src/ggml.c`](../ggml/src/ggml.c), with a pre-calibrated Qwen4-35B-A3B sidecar at [`lowend/calibration/qwen4_base_r128.bin`](calibration/qwen4_base_r128.bin) (`40.04 MiB`). Disabled by default (`-Base` in launchers).
 
 ---
 
-## 1. Architecture & Implementation
+## 1. Architecture & Calibration
 
-### BASE-Lite (Static Per-Expert Norm, `GGML_EXFOLD_BASE=1`)
-1. **Router-Logit Capture (`ggml/src/ggml.c`):** Captures full `[E, nt]` pre-softmax router logits right before `iqk_topk_moe` (and fallback `GGML_OP_ARGSORT` / `ARGSORT_THRESH`) into a small `16 × 512` buffer before `ggml_gallocr` can reuse it.
-2. **Additive Removal-Cost Selection (`ggml_exfold_apply`):**
-   - Scores each active expert across the verify wave by $D_u = \sum_{t, u \in R_t} \gamma^t w_{t,u}^2 h_u^2$ (reusing calibrated $h_u$ from `qwen4_exfold.bin`, or table-free $h_u = 1$).
-   - Optionally locks token 0's `K` experts (`GGML_EXFOLD_EXACT_T0=1`), then keeps the top-$M$ (`GGML_EXFOLD_D_TG=M`) active experts.
-   - If the wave's natural unique expert count is already $\le M$, exits immediately (100% exact).
-3. **Original-Denominator Backfill (`GGML_EXFOLD_BASE_FILL=1`):**
-   - For any token slot routed to an omitted expert, backfills from the token's highest-probability *unused* expert already in the retained active pool $A_\ell$ (zero extra expert weight fetches from RAM/NVMe), weighted by $p_{t,v} / \sum_{j \in R_t} p_{t,j}$ (matching BASE §3.5).
-   - Optional gated backfill threshold (`GGML_EXFOLD_BASE_FILL_THRESH`, default `0.0` = unconditional per paper) and edge-layer protection (`GGML_EXFOLD_MIN_LAYER` / `GGML_EXFOLD_MAX_LAYER`).
+### Full BASE PCA-128 Ridge Predictor (`qwen4_base_r128.bin`, `40.04 MiB`)
+- **Two-pass CPU streaming calibration (49,155 diverse tokens, avg 1,536 routed hits/expert):**
+  - **Pass 1 (`GGML_BASE_CAL_PCA_OUT`):** Lock-free per-layer normalized input covariance of $\bar{z} = z / \|z\|_2$ (`640 MiB` RAM) → top-128 PCA basis $U_\ell, \mu_\ell$ (`56.3%` avg variance explained).
+  - **Pass 2 (`GGML_BASE_CAL_PCA_IN` + `GGML_BASE_CAL_STATS_OUT`):** Single-pass per-`(layer, expert)` centered `128×128` ridge sufficient statistics for $y = \log(\|E_u(z)\|_2^2 + 10^{-12})$ (`660 MiB` RAM).
+  - **Offline GCV Ridge + Smearing Bias Correction + Fold:** Picks per-expert $\lambda \in [10^{-4}, 10^2]$ via GCV, applies log-normal smearing correction ($\Delta b_u = \frac{1}{2}\hat{\sigma}_u^2$), and folds back to `d=2048` ($a_u = U_\ell^\top \tilde{a}_u$ in FP16, $b_u^{\text{final}} = b_u - a_u^\top \mu_\ell$ in FP32).
+  - **Fit quality:** **`avg R² = 0.7664`** (median `0.7733`; Layer 0 = `0.893`, Layer 39 = `0.851`; `med λ = 0.10`; `avg bias +0.035`; `312/10,240` rare-expert static fallbacks).
+- **Runtime inference:** Evaluates $\hat{s}_u(z_t) = a_u^\top \bar{z}_t + b_u$ via AVX2+F16C `dot_f16_f32_avx2`, feeding $\hat{e}_u(z_t) = \exp(\hat{s}_u(z_t))$ into:
+  - **Adaptive BASE-TG (`GGML_EXFOLD_BASE_ENERGY_TG`, `2 <= nt <= 16`):** Locks token 0's `K` experts (`EXACT_T0=1`), adds remaining active experts in descending $D_u = \sum_t w_{t,u}^2 \hat{e}_u(z_t)$ until `kept_energy >= E_TG * total_energy` (clamped to `[MIN_M .. D_TG]`), then backfills omitted slots from the active pool using original top-K denominator (zero extra expert fetches).
+  - **Adaptive BASE-PP (`GGML_EXFOLD_BASE_ENERGY_PP`, `nt > 16`):** Protects first/last `PP_PROTECT` tokens per microbatch, keeps per-token minimum `k ∈ [MIN_K .. MAX_K]` capturing `>= E_PP * sum(w^2 * e_hat)`.
+  - **Edge-layer protection (`MIN_LAYER=4, MAX_LAYER=35`):** Keeps layers `0..3` & `36..39` 100% exact (eliminates all `+9%` ΔPPL tail spikes).
 
-### Full BASE (Token-Dependent PCA-128 Ridge Predictor, `GGML_EXFOLD_BASE_PATH`)
-Per BASE Table 2 (Qwen3-30B-A3B), static mean energy lags the token-dependent linear predictor by `-9.04` accuracy points (`64.46` vs `73.50`, vs `73.58` Oracle).
-
-To fit all 40 layers × 256 experts (`d = 2048`) cleanly inside 32 GB CPU RAM without 160 GiB of per-expert `2048×2048` Gram matrices, we implement a **two-pass streaming PCA-128 ridge calibrator** + offline folding:
-- **Pass 1 (`GGML_BASE_CAL_PCA_OUT=<cov.bin>`):** Accumulates lock-free per-layer normalized input covariance of $\bar{z} = z / \|z\|_2$ (`640 MiB` RAM) → `BCOV` → Python `eigh` extracts top-`r=128` basis $U_\ell \in \mathbb{R}^{r \times d}$ and mean $\mu_\ell$ → `BPCA` (`40 MiB`).
-- **Pass 2 (`GGML_BASE_CAL_PCA_IN=<pca.bin>` + `GGML_BASE_CAL_STATS_OUT=<stats.bin>`):** Projects $p_t = U_\ell(\bar{z}_t - \mu_\ell)$ at `GGML_OP_MOE_FUSED_UP_GATE` and accumulates per-`(layer, expert)` centered `128×128` Gram & cross-moments for $y = \log(\|E_u(z_t)\|_2^2 + 10^{-12})$ at `GGML_OP_MUL_MULTI_ADD` (`660 MiB` RAM, single pass across all 40 layers) → `BSTA`.
-- **Offline Solve & Fold:** Selects per-expert ridge $\lambda \in [10^{-4}, 10^2]$ (25 log-spaced points) via GCV, applies log-normal smearing bias correction ($\Delta b_u = \frac{1}{2}\hat{\sigma}_u^2$), and folds back to original `d=2048` space:
-  $$a_u = U_\ell^\top \tilde{a}_u \in \mathbb{R}^{2048}, \qquad b_u^{\text{final}} = b_u - a_u^\top \mu_\ell$$
-  stored as a `40.04 MiB` `BASE` v1 sidecar (`a_u` FP16 + `b_u` FP32).
-- **Runtime Inference:** Evaluates $\hat{s}_u(z_t) = a_u^\top \bar{z}_t + b_u$ via AVX2+F16C `dot_f16_f32_avx2` only when `n_orig_uniq > M` and only for unlocked experts (`< 0.3 ms` total across 40 layers).
+### Usage
+```powershell
+# Desktop / Laptop opt-in adaptive Full BASE (E_TG=0.97, E_PP=0.85, L4..35, PP_PROTECT=16)
+.\lowend\run_desktop.ps1 -ModelPath "C:\path\to\model.gguf" -Base
+.\lowend\run_laptop.ps1  -ModelPath "D:\path\to\epack-model.gguf" -Base
+```
 
 ---
 
-## 2. Measured BASE-Lite Results (Desktop i7-9700KF, DDR4-2800 / 70W TDP, Exact PP)
+## 2. Verified Desktop Benchmarks (i7-9700KF, DDR4-2800 / 70W TDP, `-t 7 -tb 7 -td 6`)
 
-### Part 1: Full-248K-Vocab KL / ΔPPL / Top-1 on `nt=6` Verify Waves
-Evaluated on 2 strictly held-out documents (`build_qwen4exp.cpp` + `lowend/PP_RESEARCH.md`), 1,024-token exact prefix followed by 24 consecutive `nt=6` waves (`288` BASE-decoded tokens, `48` scored wave-ends, MTP off, `GGML_TARGET_VOCAB_LIMIT=0`):
+### A. Adaptive BASE-TG (`nt=6` Held-Out Full-248K-Vocab KL & Real Desktop TG Speed, Exact PP)
+Held-out `build_qwen4exp.cpp` + `lowend/PP_RESEARCH.md` (`48` wave-ends, `n_probs=256`):
 
-| Config | Mode | Top-1 (`48` wave-ends) | MeanKL | MedKL | p95KL | ΔPPL |
-|---|---|---:|---:|---:|---:|---:|
-| **Exact** | Baseline | **100.0%** (48/48) | `0.0000` | `0.0000` | `0.0000` | `+0.00%` |
-| `BASE_M24` (Drop, Run 1) | Drop | **97.9%** (47/48) | `0.1511` | — | — | — |
-| `BASE_M24` (Backfill) | Backfill | 89.6% (43/48) | `0.1508` | `0.0329` | `0.6891` | `+3.45%` |
-| `BASE_M20_drop` | Drop | 93.8% (45/48) | `0.2035` | `0.0657` | `0.8839` | `+5.14%` |
-| `BASE_M20` (Backfill) | Backfill | 93.8% (45/48) | `0.2357` | `0.0460` | `0.8281` | `+10.55%` |
-| `BASE_M18` (Backfill) | Backfill | 93.8% (45/48) | `0.2912` | `0.0603` | `1.7997` | `+2.79%` |
-| `BASE_M18_drop` | Drop | 91.7% (44/48) | `0.2733` | `0.0322` | `1.1222` | `-3.16%` |
-| `ExFold_TG18` (ref) | Fold | 85.4% (41/48) | `0.3534` | — | — | — |
+| Config | Top-1 (48) | MeanKL | MedKL | p95KL | **ΔPPL** | Cold | Prose | Code | **Avg TG** | Code Acc | Unique Experts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Exact** | **100.0%** | `0.0000` | `0.0000` | `0.0000` | `+0.00%` | 16.46 | 18.48 | 21.20 | **18.72 t/s** | 76.5% | `0.0%` |
+| **`BASE_TG_E97_L4_35`** *(default `-Base`)* | 93.8% | **`0.0644`** | **`0.0214`** | `0.2481` | **`+0.75%`** | **18.37** | 18.04 | **22.36** | **`19.59` (+4.6%)** | **`76.6%`** | **`14.66 → 12.76 (-13.0%)`** |
+| `BASE_TG_E95_L4_35` | 91.7% | `0.0675` | `0.0275` | **`0.2195`** | **`-1.04%`** | 17.45 | 17.12 | 21.86 | `18.81` (+0.5%) | 69.2% | `14.61 → 12.06 (-17.5%)` |
+| **`BASE_TG_E92_L4_35`** | 93.8% | `0.1094` | `0.0547` | `0.3204` | **`-0.33%`** | **18.51** | 18.09 | **22.99** | **`19.86` (+6.1%)** | 70.7% | **`15.11 → 11.30 (-25.2%)`** |
+| `BASE_TG_E95_L0_39` *(no edge prot)* | 95.8% | `0.0931` | `0.0361` | `0.3067` | `+9.37%` | — | — | — | — | — | — |
 
-### Part 2: Desktop TG Speed & MTP Acceptance (`-t 7 -tb 7 -td 6`, `temp=0`, Exact PP)
-Confirmed active backfill: `exfold[BASE-Lite]: calls=10000 uniq=16.33->14.99 (-8.2%) backfill=14257 drop=0`.
+### B. Fixed-Budget Full BASE vs BASE-Lite (Static `h_e`) Ablation (`nt=6`, Exact PP)
+| Config | Top-1 (48) | MeanKL | MedKL | p95KL | Avg TG | Unique Experts |
+|---|---:|---:|---:|---:|---:|---|
+| `BASE-Lite M=24` *(static norm)* | 89.6% | `0.1508` | `0.0329` | `0.6891` | `20.48` *(vs 18.63)* | — |
+| `FullBASE M=24` (`L0..39`) | **`97.9%`** | **`0.0819`** (`-46%`) | **`0.0159`** (`-52%`) | `0.3843` | `19.24` *(vs 18.44)* | `15.44 → 15.12 (-2.1%)` |
+| `BASE-Lite M=20` *(static norm)* | 93.8% | `0.2357` | `0.0460` | `0.8281` | `20.77` *(vs 18.63)* | `16.33 → 14.99 (-8.2%)` |
+| `FullBASE M=20_L4_35` | `95.8%` | `0.0959` (`-59%`) | `0.0282` | `0.4095` | `19.11` (`Code 22.00 +7.5%`) | `15.31 → 14.54 (-5.0%)` |
+| `FullBASE M=20_drop` | `91.7%` | `0.1242` | `0.0283` | `0.4137` | — | *(Backfill > Drop on Full BASE)* |
+| `ExFold_TG18` *(ref)* | `85.4%` | `0.3534` | — | — | — | — |
 
-| Config | Cold (t/s) | Prose (t/s) | Code (t/s) | **Avg TG (t/s)** | Code MTP Acc |
-|---|---:|---:|---:|---:|---:|
-| **Exact** | 19.08 | 17.61 | 19.21 | **18.63** | 62.0% (137/221) |
-| `BASE_M24` (Backfill) | 20.17 | 21.17 | 20.10 | **20.48 (+9.9%)** | 64.7% (143/221) |
-| `BASE_M20` (Backfill) | 20.60 | 20.77 | 20.95 | **20.77 (+11.5%)** | 68.4% (143/209) |
-| `BASE_M18` (Backfill) | 20.48 | 20.69 | 20.93 | **20.70 (+11.1%)** | 71.3% (149/209) |
+### C. Adaptive BASE-PP vs `ExFold_PP4` (`-b 512 -ub 512`, 3K Held-Out PP, 64 Exact TG Steps, `PP_PROTECT=16`)
+| Config (`PP_PROTECT=16`) | PP (t/s) | Gain | Top-1 (64) | MeanKL | MedKL | p95KL | **ΔPPL** (`n=62`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact** | `86.96` | `+0.0%` | **100.0%** | `0.0000` | `0.0000` | `0.0000` | `+0.00%` |
+| `BASE_PP_E97_L4_35` | `87.60` | `+0.7%` | **95.3%** (61/64) | **`0.0176`** | `0.0000` | `0.0665` | `+1.55%` |
+| `BASE_PP_E95_L4_35` | `89.05` | `+2.4%` | 93.8% (60/64) | `0.0222` | `0.0000` | `0.0918` | `+1.31%` |
+| `BASE_PP_E95_L0_39` *(avg k=6.41)* | `89.34` | `+2.7%` | **95.3%** (61/64) | `0.0182` | `0.0001` | `0.0680` | `+2.28%` |
+| `BASE_PP_E90_L4_35` | `90.83` | `+4.5%` | 90.6% (58/64) | `0.0270` | `0.0000` | `0.1045` | **`+0.32%`** |
+| **`BASE_PP_E85_L4_35`** *(default `-Base`)* | **`92.07`** | **`+5.9%`** | **93.8%** (60/64) | **`0.0390`** | `0.0001` | `0.1626` | **`+1.06%`** |
+| **`ExFold_PP4_ref`** *(all 40L)* | **`96.61`** | **`+11.1%`** | 92.2% (59/64) | `0.0653` | `0.0001` | `0.2012` | **`+0.79%`** |
 
-### Honest Assessment (BASE-Lite vs Full BASE)
-- BASE-Lite clearly beats ExFold D-mode on both TG quality (`93.8%` vs `85.4%` Top-1, `0.20–0.29` vs `0.35` MeanKL) and TG speed (`+11.5%` with 100% Exact PP and higher MTP acceptance).
-- However, static-norm BASE-Lite still exhibits `6–10%` Top-1 flips and `+3%..+10.5%` ΔPPL on 256-expert `IQ3_XXS` — **not** near-lossless yet.
-- **Next (in progress):** Full BASE PCA-128 ridge calibration (~45K diverse tokens) + benchmark comparing `FullBASE` (`layers 0..39` and edge-protected `layers 4..35`) against BASE-Lite and Exact.
+**Key Takeaways:**
+- PCA-128 Full BASE cuts KL roughly **in half (`-46%` to `-59%`)** vs static BASE-Lite.
+- **Edge-layer protection (`L4..35`)** is mandatory for TG — it completely eliminated `+9%` ΔPPL spikes across `M=20`, `M=18`, and `E=0.95`.
+- **Adaptive Energy-Floor TG (`E=0.97, L4..35`)** strictly dominates fixed `M=20`: cuts **2.6× more unique experts (`-13.0%` vs `-5.0%`)**, lowers `MeanKL` by `33%` (`0.0644`) & `p95KL` by `39%` (`0.2481`), keeps identical Code MTP acceptance (`76.6%` vs `76.5%`), and scales even harder on 16 GB NVMe laptops where skipped experts avoid SSD reads.
+- **`GGML_EXFOLD_PP_PROTECT=16`** cut `ExFold_PP4` KL by **3×** (`0.211 → 0.0653`, `ΔPPL +0.79%`) and is now enabled by default for `-ExFold` and `-Base`.
 
 ---
 
@@ -74,4 +80,4 @@ A complete, 0-ULP bit-exact 2-branch MTP tree (`DeltaLog` ancestor-chain recurre
 Evaluated and skipped for Qwen4-35B-A3B on CPU:
 1. 30 of 40 layers are recurrent Gated DeltaNet + Conv1D (no `q K^T` attention matrix to probe; skipping/dropping tokens corrupts Conv1D & DeltaNet state).
 2. QSA already sparsifies the 10 attention layers (8K KV cache is only ~`173 MiB`).
-3. Upfront last-token attention probing breaks chunked CPU prefill (`-ub 128..512`) and multi-turn prompt caching (permanently pruned tokens cannot answer follow-up turns).
+3. Upfront last-token attention probing breaks chunked CPU prefill (`-ub 128..512`) and multi-turn prompt caching.

@@ -184,6 +184,11 @@ struct ExfoldRuntime {
     int      base_fill   = 1;     // 1 = BASE backfill from active set A_l, 0 = drop ablation
     float    base_decay  = 1.0f;  // Token position weight decay in BASE batch score (1.0 = exact paper Eq. 3)
     float    base_fill_thresh = 0.0f; // Min ratio p_backfill / p_dropped (0.0 = exact paper unconditional backfill)
+    float    base_energy_tg   = 0.0f; // Adaptive TG energy retention floor (e.g. 0.95..0.98; 0 = fixed D_TG)
+    int      base_min_m_tg    = 8;    // Minimum active pool size in adaptive TG mode
+    float    base_energy_pp   = 0.0f; // Adaptive PP per-token energy retention floor (e.g. 0.90..0.97; 0 = off)
+    int      base_pp_min_k    = 2;    // Minimum kept experts per token in adaptive PP mode
+    int      base_pp_max_k    = 8;    // Maximum kept experts per token in adaptive PP mode
     bool     has_table   = false;
     bool     has_base_pred = false;
     int      base_n_layers = 0;
@@ -209,6 +214,9 @@ struct ExfoldRuntime {
     int64_t stat_folded     = 0;
     int64_t stat_remapped   = 0;
     int64_t stat_dropped    = 0;
+    int64_t stat_pp_calls   = 0;
+    int64_t stat_pp_toks    = 0;
+    int64_t stat_pp_kept_k  = 0;
     double  stat_sum_s      = 0.0;
     double  stat_sum_loss   = 0.0;
 
@@ -241,6 +249,11 @@ struct ExfoldRuntime {
         base_fill    = get_env_i("GGML_EXFOLD_BASE_FILL", 1);
         base_decay   = get_env_f("GGML_EXFOLD_BASE_DECAY", 1.0f);
         base_fill_thresh = get_env_f("GGML_EXFOLD_BASE_FILL_THRESH", 0.0f);
+        base_energy_tg   = get_env_f("GGML_EXFOLD_BASE_ENERGY_TG", 0.0f);
+        base_min_m_tg    = get_env_i("GGML_EXFOLD_BASE_MIN_M", 8);
+        base_energy_pp   = get_env_f("GGML_EXFOLD_BASE_ENERGY_PP", 0.0f);
+        base_pp_min_k    = get_env_i("GGML_EXFOLD_BASE_PP_MIN_K", 2);
+        base_pp_max_k    = get_env_i("GGML_EXFOLD_BASE_PP_MAX_K", 8);
         max_loss_f   = get_env_f("GGML_EXFOLD_MAX_LOSS", 0.99f);
         if (max_loss_f < 0.0f) max_loss_f = 0.0f;
         if (max_loss_f > 1.0f) max_loss_f = 1.0f;
@@ -248,7 +261,7 @@ struct ExfoldRuntime {
 
         // Optional Full BASE linear energy predictor sidecar (GGML_EXFOLD_BASE_PATH)
         const char * base_path = std::getenv("GGML_EXFOLD_BASE_PATH");
-        if (base_path && base_path[0] != '\0' && d_tg > 0) {
+        if (base_path && base_path[0] != '\0' && (d_tg > 0 || base_energy_tg > 0.0f || base_energy_pp > 0.0f)) {
             FILE * bf = std::fopen(base_path, "rb");
             if (bf) {
                 BasePredFileHeader bh{};
@@ -283,11 +296,12 @@ struct ExfoldRuntime {
                         active = true;
                         fprintf(stderr,
                                 "exfold[BASE-Full]: loaded '%s' v%u (%d layers x %d experts x %d embd, rank=%d, cal_tokens=%llu, %.2f MiB) | "
-                                "D_TG=%d fill=%d thresh=%.2f exact_t0=%d decay=%.2f layers=[%d..%d]\n",
+                                "D_TG=%d E_TG=%.3f(minM=%d) E_PP=%.3f(k=%d..%d,prot=%d) fill=%d thresh=%.2f exact_t0=%d layers=[%d..%d]\n",
                                 base_path, bh.version, base_n_layers, base_n_expert, base_n_embd, base_rank,
                                 (unsigned long long)bh.n_tokens,
                                 (double)(n_a * sizeof(ggml_fp16_t) + n_b * sizeof(float)) / (1024.0 * 1024.0),
-                                d_tg, base_fill, base_fill_thresh, exact_t0, base_decay, min_layer, max_layer);
+                                d_tg, base_energy_tg, base_min_m_tg, base_energy_pp, base_pp_min_k, base_pp_max_k, pp_protect,
+                                base_fill, base_fill_thresh, exact_t0, min_layer, max_layer);
                     } else {
                         base_a_f16.clear();
                         base_b_f32.clear();
@@ -302,7 +316,7 @@ struct ExfoldRuntime {
             }
         }
 
-        if (p_pp <= 0 && p_tg <= 0 && d_pp <= 0 && d_tg <= 0) {
+        if (p_pp <= 0 && p_tg <= 0 && d_pp <= 0 && d_tg <= 0 && !has_base_pred) {
             active = false;
             return;
         }
@@ -619,7 +633,7 @@ int ggml_exfold_base_enabled(void) {
     int v = g_ggml_exfold_base_active;
     if (v < 0) {
         const ExfoldRuntime & rt = get_rt();
-        v = (rt.active && rt.base_mode > 0 && rt.d_tg > 0) ? 1 : 0;
+        v = (rt.active && rt.base_mode > 0 && (rt.d_tg > 0 || rt.base_energy_tg > 0.0f)) ? 1 : 0;
         g_ggml_exfold_base_active = v;
     }
     return v;
@@ -689,15 +703,120 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
     const bool is_pp = (nt > 16);
 
     // ========================================================================
-    // BASE path (arXiv:2609.36222v1): TG batched verify (2 <= nt <= 16)
-    //   1. Score each active expert by D_u = sum_{t, u in R_t} decay_t * w_{t,u}^2 * e_hat_u(z_t)
-    //      where Full BASE uses e_hat_u(z_t) = exp(a_u^T z_bar_t + b_u), or static h_u^2 fallback
-    //   2. Keep top-M = D_TG experts (optionally locking token 0's K experts first)
-    //   3. Backfill omitted slots from remaining active-set experts ranked by original
-    //      router prob, weighted by prob / orig_topK_denom (zero extra expert fetches!)
+    // Adaptive Energy-Floor BASE-PP path: per-token predicted removal energy
+    //   For each prompt token t (outside pp_protect ends), rank its K routed experts
+    //   by E_{t,j} = w_{t,j}^2 * exp(a_e^T z_bar_t + b_e) and keep minimum prefix
+    //   k in [base_pp_min_k .. base_pp_max_k] capturing >= base_energy_pp * sum(E).
     // ========================================================================
-    if (!is_pp && rt.base_mode > 0 && nt >= 2 && rt.d_tg > 0 && rt.d_tg < E) {
-        const int M = rt.d_tg;
+    if (is_pp && rt.has_base_pred && rt.base_energy_pp > 0.0f &&
+        cur_z && cur_z->type == GGML_TYPE_F32 && (int)cur_z->ne[0] == rt.base_n_embd &&
+        layer_id < rt.base_n_layers && E == rt.base_n_expert) {
+        const int d = rt.base_n_embd;
+        const ggml_fp16_t * a_layer = rt.base_a_f16.data() + (size_t)layer_id * (size_t)E * (size_t)d;
+        const float       * b_layer = rt.base_b_f32.data() + (size_t)layer_id * (size_t)E;
+        const int prot  = (rt.pp_protect > 0) ? rt.pp_protect : 0;
+        const int min_k = std::max(1, std::min(K, rt.base_pp_min_k));
+        const int max_k = std::max(min_k, std::min(K, rt.base_pp_max_k));
+        const float e_thresh = rt.base_energy_pp;
+
+        float z_bar[kMaxEmbd];
+        int64_t kept_sum = 0;
+
+        for (int t = 0; t < nt; ++t) {
+            if (prot > 0 && (nt <= 2 * prot || t < prot || t >= nt - prot)) {
+                kept_sum += K;
+                continue;
+            }
+            const float * z_row = get_z_row(cur_z, t, nt);
+            if (!z_row) {
+                kept_sum += K;
+                continue;
+            }
+            const float nrm2 = dot_f32_avx2(z_row, z_row, d);
+            const float inv  = 1.0f / std::sqrt(nrm2 + 1e-12f);
+            for (int k = 0; k < d; ++k) z_bar[k] = z_row[k] * inv;
+
+            char * id_row = (char *)ids->data + (size_t)t * ids->nb[1];
+            char * w_row  = (char *)weights->data + (size_t)t * weights->nb[2];
+
+            int   order[kMaxK];
+            float en[kMaxK];
+            int   n_val = 0;
+            float tot_e = 0.0f;
+
+            for (int j = 0; j < K; ++j) {
+                const int32_t e = *(const int32_t *)(id_row + (size_t)j * ids->nb[0]);
+                const float   w = *(const float   *)(w_row  + (size_t)j * weights->nb[1]);
+                if (e >= 0 && e < E && w > 0.0f) {
+                    float s_hat = b_layer[e] + dot_f16_f32_avx2(a_layer + (size_t)e * (size_t)d, z_bar, d);
+                    if (s_hat >  20.0f) s_hat =  20.0f;
+                    if (s_hat < -20.0f) s_hat = -20.0f;
+                    const float ej = (w * w) * std::exp(s_hat);
+                    en[j] = ej;
+                    tot_e += ej;
+                    order[n_val++] = j;
+                } else {
+                    en[j] = -1.0f;
+                }
+            }
+
+            if (n_val <= min_k || tot_e <= 1e-20f) {
+                kept_sum += n_val;
+                continue;
+            }
+
+            // Insertion sort descending by predicted individual removal energy en[j]
+            for (int a = 1; a < n_val; ++a) {
+                int key = order[a];
+                float kv = en[key];
+                int b = a - 1;
+                while (b >= 0 && en[order[b]] < kv) {
+                    order[b + 1] = order[b];
+                    --b;
+                }
+                order[b + 1] = key;
+            }
+
+            const float target_e = e_thresh * tot_e;
+            float acc_e = 0.0f;
+            int k_keep = 0;
+            while (k_keep < n_val && k_keep < max_k) {
+                acc_e += en[order[k_keep]];
+                ++k_keep;
+                if (k_keep >= min_k && acc_e >= target_e) break;
+            }
+            kept_sum += k_keep;
+
+            for (int a = k_keep; a < n_val; ++a) {
+                const int slot = order[a];
+                *(int32_t *)(id_row + (size_t)slot * ids->nb[0])    = -1;
+                *(float   *)(w_row  + (size_t)slot * weights->nb[1]) = 0.0f;
+            }
+        }
+
+        if (rt.stats) {
+            ++rt.stat_pp_calls;
+            rt.stat_pp_toks   += nt;
+            rt.stat_pp_kept_k += kept_sum;
+            if ((rt.stat_pp_calls % 400) == 0) {
+                fprintf(stderr, "exfold[BASE-PP]: calls=%lld toks=%lld avg_k=%.2f / %d (%.1f%% slots kept)\n",
+                        (long long)rt.stat_pp_calls, (long long)rt.stat_pp_toks,
+                        (double)rt.stat_pp_kept_k / (double)rt.stat_pp_toks, K,
+                        100.0 * (double)rt.stat_pp_kept_k / ((double)rt.stat_pp_toks * K));
+            }
+        }
+        return;
+    }
+
+    // ========================================================================
+    // BASE-TG path (arXiv:2609.36222v1): TG batched verify (2 <= nt <= 16)
+    //   Supports both fixed budget (D_TG=M) AND adaptive energy floor (E_TG in (0,1))
+    // ========================================================================
+    const bool base_tg_adaptive = (!is_pp && rt.base_mode > 0 && nt >= 2 && rt.base_energy_tg > 0.0f);
+    const bool base_tg_fixed    = (!is_pp && rt.base_mode > 0 && nt >= 2 && rt.d_tg > 0 && rt.d_tg < E);
+    if (base_tg_adaptive || base_tg_fixed) {
+        const int M_cap = (rt.d_tg > 0 && rt.d_tg < E) ? rt.d_tg : E;
+        const int M_min = base_tg_adaptive ? std::max(K, rt.base_min_m_tg) : M_cap;
 
         int32_t orig_id[kBaseMaxNt][kMaxK];
         float   orig_w[kBaseMaxNt][kMaxK];
@@ -720,13 +839,13 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
             }
         }
 
-        if (n_orig_uniq <= M) {
+        if (n_orig_uniq <= M_min) {
             if (rt.stats) {
                 ++rt.stat_calls;
                 rt.stat_orig_uniq += n_orig_uniq;
                 rt.stat_new_uniq  += n_orig_uniq;
             }
-            return; // Already within budget M: 100% exact!
+            return; // Already within min budget: 100% exact!
         }
 
         uint8_t in_pool[kMaxExperts];
@@ -735,7 +854,7 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
         std::memset(in_pool, 0, (size_t)E);
 
         if (rt.exact_t0) {
-            for (int j = 0; j < K && n_pool < M; ++j) {
+            for (int j = 0; j < K && n_pool < M_cap; ++j) {
                 int e = orig_id[0][j];
                 if (e >= 0 && e < E && !in_pool[e]) {
                     in_pool[e] = 1;
@@ -769,7 +888,8 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
                 }
                 for (int j = 0; j < K; ++j) {
                     const int32_t e = orig_id[t][j];
-                    if (e < 0 || e >= E || in_pool[e]) continue;
+                    if (e < 0 || e >= E) continue;
+                    if (!base_tg_adaptive && in_pool[e]) continue;
                     const float w = orig_w[t][j];
                     float s_hat = b_layer[e];
                     if (has_z) {
@@ -788,7 +908,8 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
             for (int t = 0; t < nt; ++t) {
                 for (int j = 0; j < K; ++j) {
                     const int32_t e = orig_id[t][j];
-                    if (e < 0 || e >= E || in_pool[e]) continue;
+                    if (e < 0 || e >= E) continue;
+                    if (!base_tg_adaptive && in_pool[e]) continue;
                     const float h = h_vec ? h_vec[e] : 1.0f;
                     const float wh = orig_w[t][j] * h;
                     score[e] += decay * (wh * wh);
@@ -799,17 +920,47 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
 
         int active_list[kMaxExperts];
         int n_act = 0;
+        double total_energy = 0.0;
+        double kept_energy  = 0.0;
         for (int e = 0; e < E; ++e) {
-            if (cur_uniq[e] && !in_pool[e]) active_list[n_act++] = e;
+            if (!cur_uniq[e]) continue;
+            total_energy += (double)score[e];
+            if (in_pool[e]) {
+                kept_energy += (double)score[e];
+            } else {
+                active_list[n_act++] = e;
+            }
         }
-        const int need = std::min(M - n_pool, n_act);
-        if (need > 0) {
-            std::partial_sort(active_list, active_list + need, active_list + n_act,
+
+        if (base_tg_adaptive) {
+            std::sort(active_list, active_list + n_act,
                 [&](int a, int b) { return score[a] > score[b]; });
-            for (int idx = 0; idx < need; ++idx) {
+            const double target_energy = (double)rt.base_energy_tg * total_energy;
+            for (int idx = 0; idx < n_act && n_pool < M_cap; ++idx) {
+                if (n_pool >= M_min && kept_energy >= target_energy) break;
                 int e = active_list[idx];
                 in_pool[e] = 1;
                 pool_list[n_pool++] = e;
+                kept_energy += (double)score[e];
+            }
+            if (n_pool >= n_orig_uniq) {
+                if (rt.stats) {
+                    ++rt.stat_calls;
+                    rt.stat_orig_uniq += n_orig_uniq;
+                    rt.stat_new_uniq  += n_orig_uniq;
+                }
+                return; // Adaptive floor kept all experts: 100% exact!
+            }
+        } else {
+            const int need = std::min(M_cap - n_pool, n_act);
+            if (need > 0) {
+                std::partial_sort(active_list, active_list + need, active_list + n_act,
+                    [&](int a, int b) { return score[a] > score[b]; });
+                for (int idx = 0; idx < need; ++idx) {
+                    int e = active_list[idx];
+                    in_pool[e] = 1;
+                    pool_list[n_pool++] = e;
+                }
             }
         }
 

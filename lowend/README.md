@@ -22,16 +22,17 @@ Both Laptop and Desktop share the **exact same unified C++ source** on `main`; h
 - **Windows Direct I/O v3 (`GGML_PP_MOE_DIO=1`)**: Overlapped async ring buffer for streaming cold experts directly off NVMe on 16 GB laptops without thrashing the OS file cache (disabled on 32 GB desktops).
 - **Windows 2 MiB Large Pages + Async PLE Prefetch** (`GGML_WIN_EXP_LP_MIB=5000`, `GGML_WIN_PLE_PREFETCH=2`): Overlaps Shard-2 per-layer-embedding reads with Layer 0 and eliminates TLB misses on hot weights.
 
-### Opt-In Near-Lossless / Fast Modes (`-ExFold` / `-Fast`)
-- **ExFold Unified MoE Expert Folding (`arXiv:2608.24938`)**: Pre-calibrated directed scalar-projector table ([`lowend/calibration/qwen4_exfold.bin`](calibration/qwen4_exfold.bin), `10.0 MiB`, calibrated on 15,099 diverse tokens covering C++/Python/Rust/SQL code, math, English prose, and Ukrainian/Cyrillic). Replaces destructive `-ser` expert skipping with directional folding (`P_PP=4, P_TG=6, D_TG=18`, `loss <= 0.99` safeguard).
-- **`-Fast` Mode**: Combines ExFold with lenient MTP acceptance (`GGML_SPEC_LENIENT_P=0.50`, `p_min=0.55`).
+### Opt-In Near-Lossless / Fast Modes (`-Base` / `-ExFold` / `-Fast`)
+- **Full BASE Adaptive Energy-Floor (`-Base`, `arXiv:2609.36222v1`)**: Pre-calibrated PCA-128 ridge expert-energy predictor ([`lowend/calibration/qwen4_base_r128.bin`](calibration/qwen4_base_r128.bin), `40.04 MiB`, `avg R² = 0.7664` on 49,155 tokens). Protects edge layers `0..3` & `36..39` and prompt boundaries (`PP_PROTECT=16`), using adaptive `E_TG=0.97` (`-13%` unique TG experts, `MeanKL=0.064`, `ΔPPL=+0.75%`, identical MTP Code acceptance) + `E_PP=0.85` (`MeanKL=0.039`, `MedKL=0.0001`). See [BASE.md](BASE.md).
+- **ExFold Unified MoE Expert Folding (`-ExFold`, `arXiv:2608.24938`)**: Pre-calibrated directed scalar-projector table ([`lowend/calibration/qwen4_exfold.bin`](calibration/qwen4_exfold.bin), `10.0 MiB`, calibrated on 15,099 diverse tokens). Now enables `PP_PROTECT=16` by default (`3×` lower KL: `0.065`, `+0.79%` ΔPPL at `+11–18%` PP).
+- **`-Fast` Mode**: Combines ExFold (`PP_PROTECT=16`) with lenient MTP acceptance (`GGML_SPEC_LENIENT_P=0.50`, `p_min=0.55`).
 
 ---
 
 ### Experimental approximations & research notes
 
 - [RidgeFill calibration and local results](RIDGEFILL.md) cover an opt-in Qwen4Exp prefill projection path (disabled by default; v2 fixes needle recall but shows `~10%` Top-1 flip / `+3–5%` ΔPPL).
-- [BASE (`arXiv:2609.36222v1`) & MoE exploration notes](BASE.md) cover our opt-in decode-only batch expert selector (`BASE-Lite` measured `+11.5%` TG at 100% Exact PP; Full BASE PCA-128 ridge calibrator & runtime wired, calibration in progress) plus archived negative/rejected results for 2-branch MTP trees (`TreeWY`) and `SPTS`. Keep both disabled for default lossless runs.
+- [BASE & MoE exploration notes](BASE.md) include full KL/ΔPPL/TG/PP ablations for BASE-Lite, Fixed Full BASE, Adaptive BASE, plus archived negative/rejected notes for 2-branch MTP trees (`TreeWY`) and `SPTS`.
 
 ## Verified Benchmarks (Qwen4-35B-A3B `IQ3_XXS`)
 

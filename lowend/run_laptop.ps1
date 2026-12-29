@@ -15,6 +15,7 @@ param(
     [switch]$FullVocab,
     [switch]$FullMtpVocab,
     [switch]$ExFold,
+    [switch]$Base,
     [switch]$Fast,
     [switch]$Fast48k,
     [switch]$DynMtp,
@@ -31,8 +32,10 @@ Laptop launcher for Qwen4-35B-A3B (16 GB RAM, AMD Ryzen 7 5700U / Zen 2 / NVMe, 
 
 Modes:
   (default)                Lossless local v3 + HC Package 1 + DIO v3 + 3-lever MTP + AVX2 SIMD argmax.
-  -ExFold                  ExFold unified MoE expert folding (P_PP=4, P_TG=6, D_TG=18 via calibrated
-                           lowend\calibration\qwen4_exfold.bin).
+  -ExFold                  ExFold unified MoE expert folding (P_PP=4 with PP_PROTECT=16, P_TG=6, D_TG=18
+                           via calibrated lowend\calibration\qwen4_exfold.bin).
+  -Base                    Adaptive Energy-Floor Full BASE (PCA-128 ridge, L4..35, E_TG=0.97, E_PP=0.85,
+                           PP_PROTECT=16 via lowend\calibration\qwen4_base_r128.bin).
   -Fast                    ExFold (P_PP=3) + lenient MTP accept (p=0.50).
   -Lossless                100% lossless: original GGUF, full 248k target vocab, FP32 DeltaNet ckpt.
   -FullVocab               Full 248k target vocab + 64k/12k-Cyrillic MTP vocab.
@@ -149,16 +152,44 @@ $env:GGML_MTP_EXPERT_USED = "0"
 $env:GGML_WIN_PREWARM_HOT = "0"
 $env:GGML_WIN_MLOCK_EXP_TIERS = "1"
 
+$BaseTable = Join-Path $LowendDir "calibration\qwen4_base_r128.bin"
+if (-not (Test-Path $BaseTable)) { $BaseTable = Join-Path $RepoRoot "desktop_opt\base_cal\qwen4_base_r128.bin" }
+$UseBase = ($Base -and -not $Lossless -and (Test-Path $BaseTable))
+
 $ExFoldTable = Join-Path $LowendDir "calibration\qwen4_exfold.bin"
 if (-not (Test-Path $ExFoldTable)) { $ExFoldTable = Join-Path $RepoRoot "qwen4_exfold.bin" }
-$UseExFold = (($ExFold -or $Fast) -and -not $Lossless -and (Test-Path $ExFoldTable))
-if ($UseExFold) {
+$UseExFold = (($ExFold -or $Fast) -and -not $UseBase -and -not $Lossless -and (Test-Path $ExFoldTable))
+
+Remove-Item Env:GGML_EXFOLD_PATH, Env:GGML_EXFOLD_BASE, Env:GGML_EXFOLD_BASE_PATH, Env:GGML_EXFOLD_BASE_FILL,
+    Env:GGML_EXFOLD_BASE_DECAY, Env:GGML_EXFOLD_BASE_FILL_THRESH, Env:GGML_EXFOLD_BASE_ENERGY_TG,
+    Env:GGML_EXFOLD_BASE_MIN_M, Env:GGML_EXFOLD_BASE_ENERGY_PP, Env:GGML_EXFOLD_BASE_PP_MIN_K,
+    Env:GGML_EXFOLD_BASE_PP_MAX_K, Env:GGML_EXFOLD_P_PP, Env:GGML_EXFOLD_P_TG, Env:GGML_EXFOLD_D_PP,
+    Env:GGML_EXFOLD_D_TG, Env:GGML_EXFOLD_PP_PROTECT, Env:GGML_EXFOLD_MIN_LAYER, Env:GGML_EXFOLD_MAX_LAYER -ErrorAction SilentlyContinue
+
+if ($UseBase) {
+    $env:GGML_EXFOLD_BASE_PATH      = $BaseTable
+    $env:GGML_EXFOLD_BASE           = "1"
+    $env:GGML_EXFOLD_BASE_FILL      = "1"
+    $env:GGML_EXFOLD_BASE_DECAY     = "1.0"
+    $env:GGML_EXFOLD_BASE_ENERGY_TG = "0.97"
+    $env:GGML_EXFOLD_BASE_MIN_M     = "8"
+    $env:GGML_EXFOLD_D_TG           = "28"
+    $env:GGML_EXFOLD_BASE_ENERGY_PP = "0.85"
+    $env:GGML_EXFOLD_BASE_PP_MIN_K  = "2"
+    $env:GGML_EXFOLD_BASE_PP_MAX_K  = "8"
+    $env:GGML_EXFOLD_PP_PROTECT     = "16"
+    $env:GGML_EXFOLD_EXACT_T0       = "1"
+    $env:GGML_EXFOLD_MIN_LAYER      = "4"
+    $env:GGML_EXFOLD_MAX_LAYER      = "35"
+    $env:GGML_EXFOLD_STATS          = "0"
+    Write-Host ("Full BASE enabled (Adaptive E_TG=0.97, E_PP=0.85, L4..35, PP_PROTECT=16, table={0})" -f $BaseTable) -ForegroundColor Cyan
+} elseif ($UseExFold) {
     $env:GGML_EXFOLD_PATH       = $ExFoldTable
     $env:GGML_EXFOLD_P_PP       = if ($Fast) { "3" } else { "4" }
     $env:GGML_EXFOLD_P_TG       = "6"
     $env:GGML_EXFOLD_D_PP       = "0"
     $env:GGML_EXFOLD_D_TG       = "18"
-    $env:GGML_EXFOLD_PP_PROTECT = "0"
+    $env:GGML_EXFOLD_PP_PROTECT = "16"
     $env:GGML_EXFOLD_EXACT_T0   = "1"
     $env:GGML_EXFOLD_D_REMAP    = "1"
     $env:GGML_EXFOLD_RENORM     = "0"
@@ -167,9 +198,7 @@ if ($UseExFold) {
     $env:GGML_EXFOLD_STATS      = "0"
     $env:GGML_WIN_SPIN_BARRIER  = "2048"
     $env:GGML_PP_Q7_ACT         = "1"
-    Write-Host ("ExFold enabled (P_PP={0}, P_TG=6, D_TG=18, Spin=2048, PP_Q7=1, table={1})" -f $env:GGML_EXFOLD_P_PP, $ExFoldTable) -ForegroundColor Cyan
-} else {
-    Remove-Item Env:GGML_EXFOLD_PATH -ErrorAction SilentlyContinue
+    Write-Host ("ExFold enabled (P_PP={0}, PP_PROTECT=16, P_TG=6, D_TG=18, Spin=2048, PP_Q7=1, table={1})" -f $env:GGML_EXFOLD_P_PP, $ExFoldTable) -ForegroundColor Cyan
 }
 
 if ($Fast) {
