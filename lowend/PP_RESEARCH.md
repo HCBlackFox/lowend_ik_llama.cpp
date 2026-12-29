@@ -265,3 +265,42 @@ Measured directly from `qwen4_epack` (`262,144` R4 superblocks per MoE tensor; `
   - Full 256 experts: **`6.91 GiB`** (`7,072 MiB`); Top-128: **`3.45 GiB`**; Top-64: **`1.73 GiB`**.
 - **Route A Total Expected Gain (Stacked):** **`1.20×–1.31×` (`+20–31%` 100% 0-ULP lossless PP → `95–110 t/s` comb., `112–125 t/s` warm)**.
 - **Route B Total Expected Gain (`B1` head+tail MoE reduction + `B2` SSP-routed `RidgeFill v2`):** **`1.55×–1.85×` (`125–155 t/s` comb., `150–175 t/s` warm)** on `≥ 1K` unseen prompts; **`1.85×–2.25×` (`150–185 t/s`)** when stacked with Route A.
+
+### 4. Route A Phase 1 Empirical Results: Offline Read-Only Mmap `IQ3_S_R4` Nibble Sidecar (`IQ3NIB01`)
+
+Implemented as an opt-in (`default OFF`) zero-private-RAM read-only mmap sidecar (`GGML_IQ3S_NIB_PATH`, `GGML_IQ3S_NIB_MAX_EXP`) with Expert-Pack strided lookup (`iqk_gemm_iquants.cpp`), DIO v3 residency/standby probing (`ggml-moe-dio.cpp`), Windows ST-MoE prefetch redirection (`ggml-moe-prefetch.cpp`), and standalone AVX2 offline builder (`lowend/build_iq3s_nib.cpp`).
+
+#### Pre-Implementation Audits (Two Items Ruled Out Before Coding)
+1. **`IQ4_XS_R8 → Q8_0_R8` PP sidecar dropped:** `IQ4_XS_R8` (`385.88M` params in `461 ms` = `1.195 ms/Mparam`) already matches `Q8_0_R8` (`379.58M` params in `463 ms` = `1.220 ms/Mparam`) on Zen 2 AVX2; expanding it would yield ~0% gain at 2× byte footprint.
+2. **HC `FMA + FUSED_RMS_NORM` already fused:** `GGML_PP_HC_PAIR=1` + `GGML_PP_HC_PAIR_ALLOC=1` already fuse `hc_combine` + `RESHAPE` + `FUSED_RMS_NORM` + inline `quantize_row_q8_2_x4` (timed inside `FMA` / `MULTI_ADD_UNARY_SCALE` profiler buckets).
+3. **NVMe DIO throughput measured on `D:`** (`FILE_FLAG_NO_BUFFERING`, QD=6): `512 KiB = 1.77 GiB/s`, **`1536 KiB = 1.91 GiB/s`**, `4096 KiB = 1.83 GiB/s` — confirming DIO-streaming `8.77 GiB` per `ub=512` graph (`4.59 s`) is slower than in-RAM compute (`1.82 s`), so read-only mmap was used instead.
+
+#### Isolated 8-Thread Zen 2 DDR4-Realistic Microbenchmark (`256` experts, `512×2048`, `110 MiB → 136 MiB`, clean `-O3 -march=znver2`)
+Exact integer equivalence verified (`max_i32_diff = 0`, `max_diff = 0.00e+00` vs `mul_mat_iq3_s_r4_q8_k_multi`):
+
+| `ny` (tokens/expert) | Compact `IQ3_S_R4` | Nibble `IQ3_S_R4_NIB` | Speedup | Nibble GOPS |
+|---:|---:|---:|---:|---:|
+| `1` | `5.45 ms` | `5.36 ms` | `1.02×` | — |
+| `2` | `5.36 ms` | `5.35 ms` | `1.00×` | — |
+| `4` | `6.91 ms` | `5.41 ms` | **`1.28×`** | `396.8` |
+| `5` (MTP-5) | `8.46 ms` | `5.17 ms` | **`1.64×`** | `518.9` |
+| `8` (`ub=256` PP) | `8.96 ms` | `5.90 ms` | **`1.52×`** | `728.3` |
+| `16` (`ub=512` PP) | `12.50 ms` | `9.39 ms` | **`1.33×`** | `914.5` |
+| `32` | `19.57 ms` | `17.59 ms` | `1.11×` | `976.8` |
+| `64` | `37.25 ms` | `36.93 ms` | `1.01×` | `930.3` |
+
+#### End-to-End 16 GB Laptop `llama-server.exe` Sweep (`qwen4_iq3s_nib.bin`, `66` tensors / `31` layers / `8.77 GiB`, built in `51.74 s`)
+Tested on Lenovo 15ALC05 (Ryzen 7 5700U, 16 GB DDR4-3200, NVMe) with two distinct unseen prompts (`PP1` = `2,269t` cold, `PP2` = `2,221t` warm with `0` KV prefix overlap) + `128t` MTP-5 code TG (`build_znver2_pgo` incremental build, stale PGO):
+
+| Config | PP1 (cold, 2269t) | PP2 (warm unseen, 2221t) | TG (MTP-5, 128t) | Peak WS | Priv |
+|---|---:|---:|---:|---:|---:|
+| **`OFF_DIO1`** | **`84.27 t/s`** | `88.81 t/s` | `11.66 t/s` | `11,692 MiB` | `833 MiB` |
+| **`ON128_DIO1`** | `80.96 t/s` (-3.9%) | **`90.88 t/s` (+2.3%)** | `10.90 t/s` (-6.5%) | `11,895 MiB` | `853 MiB` |
+| `ON256_DIO1` | `72.64 t/s` (-13.8%) | `82.08 t/s` (-7.6%) | `10.46 t/s` (-10.3%) | `11,585 MiB` | `850 MiB` |
+| `ON256_DIO0` | `67.41 t/s` (-20.0%) | `82.01 t/s` (-7.7%) | `9.20 t/s` (-21.1%) | `11,756 MiB` | `845 MiB` |
+| `OFF_DIO0` | `80.83 t/s` (-4.1%) | `83.72 t/s` (-5.7%) | **`13.42 t/s`** (+15.1%) | `11,763 MiB` | `828 MiB` |
+
+#### Key Hardware Finding (16 GB RAM Ceiling)
+- **Zero private commit overhead achieved** (`Priv`: `833 → 853 MiB`), and **`ON128_DIO1` beat baseline on warm unseen PP (`88.81 → 90.88 t/s`, `+2.3%`)** even with stale cold-PGO codegen on `mul_mat_iq3_s_r4_nib_q8_k_any`.
+- **However, Windows hard-caps process Working Set at `~11.7–11.9 GiB` on 16 GB RAM.** Because `qwen4_epack` (`10.73 GiB` sparse MoE + `~2.1 GiB` dense/KV/runtime ≈ `12.8 GiB`) is already at that ceiling, expanding all 256 experts (`+1.68 GiB`) triggers Working Set eviction to the `1.91 GiB/s` NVMe (17× slower than DDR4), causing `ON256` to regress (`-7.6%` warm PP, `-13.8%` cold PP).
+- **Implication:** The sidecar (`GGML_IQ3S_NIB_PATH`) is useful on `≥ 24–32 GB` RAM hosts where the full `14.5 GiB` working set stays resident (unlocking the measured `1.33×–1.64×` `IQ3_S_R4` kernel win), whereas on a 16 GB laptop, any NVMe-backed breakthrough must **reduce** or keep constant active RAM footprint (e.g. NVMe-backed Route B multi-domain/multi-rank BASE + routing tables, or lossless NVMe prefix/document-block state caching).

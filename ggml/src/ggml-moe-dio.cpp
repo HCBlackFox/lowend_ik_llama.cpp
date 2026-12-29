@@ -1,4 +1,7 @@
 #include "ggml-moe-dio.h"
+#if defined(GGML_USE_IQK_MULMAT)
+#include "iqk/iqk_mul_mat.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -325,6 +328,139 @@ static void os_probe_residency(const void *, size_t, size_t, const int *, int n,
 static uint64_t os_avail_phys_mib() { return 4096; }
 static uint64_t os_now_ns() { return 0; }
 #endif
+
+static inline void resolve_role_addr(
+        const void * role_base, size_t stride, size_t role_bytes, int exp_id,
+        uintptr_t * out_ptr, size_t * out_len) {
+    const void * src = static_cast<const char *>(role_base) + (size_t)exp_id * stride;
+#if defined(GGML_USE_IQK_MULMAT)
+    size_t nib_bytes = 0;
+    if (const void * nib = iqk_iq3s_nibble_probe_ptr(src, &nib_bytes)) {
+        *out_ptr = reinterpret_cast<uintptr_t>(nib);
+        *out_len = nib_bytes;
+        return;
+    }
+#endif
+    *out_ptr = reinterpret_cast<uintptr_t>(src);
+    *out_len = role_bytes;
+}
+
+static void os_probe_residency_roles(
+        const void * up_data,   size_t up_bytes,
+        const void * gate_data, size_t gate_bytes,
+        const void * down_data, size_t down_bytes,
+        size_t stride,
+        const int * active_exps, int n_active,
+        uint8_t * is_resident_out) {
+#if defined(_WIN32)
+    if (n_active <= 0) return;
+    static const auto fn = []() -> BOOL (WINAPI *)(HANDLE, PVOID, DWORD) {
+        HMODULE hm = GetModuleHandleA("psapi.dll");
+        if (!hm) hm = LoadLibraryA("psapi.dll");
+        if (hm) {
+            auto p = reinterpret_cast<BOOL (WINAPI *)(HANDLE, PVOID, DWORD)>(
+                GetProcAddress(hm, "QueryWorkingSetEx"));
+            if (p) return p;
+        }
+        HMODULE hk = GetModuleHandleA("kernel32.dll");
+        return hk ? reinterpret_cast<BOOL (WINAPI *)(HANDLE, PVOID, DWORD)>(
+            GetProcAddress(hk, "K32QueryWorkingSetEx")) : nullptr;
+    }();
+    if (!fn) {
+        for (int i = 0; i < n_active; ++i) is_resident_out[i] = 1;
+        return;
+    }
+    PSAPI_WORKING_SET_EX_INFORMATION probes[DIO_MAX_EXPERTS * 3];
+    const int n_lim = std::min(n_active, DIO_MAX_EXPERTS);
+    for (int i = 0; i < n_lim; ++i) {
+        const int e = active_exps[i];
+        uintptr_t p0, p1, p2;
+        size_t l0, l1, l2;
+        resolve_role_addr(up_data,   stride, up_bytes,   e, &p0, &l0);
+        resolve_role_addr(gate_data, stride, gate_bytes, e, &p1, &l1);
+        resolve_role_addr(down_data, stride, down_bytes, e, &p2, &l2);
+        probes[i * 3 + 0].VirtualAddress = reinterpret_cast<PVOID>(p0 & ~(uintptr_t)(DIO_ALIGN - 1));
+        probes[i * 3 + 0].VirtualAttributes.Flags = 0;
+        probes[i * 3 + 1].VirtualAddress = reinterpret_cast<PVOID>((p1 + l1 / 2) & ~(uintptr_t)(DIO_ALIGN - 1));
+        probes[i * 3 + 1].VirtualAttributes.Flags = 0;
+        probes[i * 3 + 2].VirtualAddress = reinterpret_cast<PVOID>((p2 + (l2 ? l2 - 1 : 0)) & ~(uintptr_t)(DIO_ALIGN - 1));
+        probes[i * 3 + 2].VirtualAttributes.Flags = 0;
+    }
+    const DWORD cb = (DWORD)((size_t)n_lim * 3 * sizeof(PSAPI_WORKING_SET_EX_INFORMATION));
+    if (!fn(GetCurrentProcess(), probes, cb)) {
+        for (int i = 0; i < n_active; ++i) is_resident_out[i] = 1;
+        return;
+    }
+    for (int i = 0; i < n_lim; ++i) {
+        const bool v0 = (probes[i * 3 + 0].VirtualAttributes.Flags & (ULONG_PTR)1u) != 0;
+        const bool v1 = (probes[i * 3 + 1].VirtualAttributes.Flags & (ULONG_PTR)1u) != 0;
+        const bool v2 = (probes[i * 3 + 2].VirtualAttributes.Flags & (ULONG_PTR)1u) != 0;
+        is_resident_out[i] = (v0 && v1 && v2) ? 1 : 0;
+    }
+    for (int i = n_lim; i < n_active; ++i) is_resident_out[i] = 1;
+#elif defined(__linux__)
+    const long pg = ::sysconf(_SC_PAGESIZE);
+    const size_t page_sz = (pg > 0) ? (size_t)pg : DIO_ALIGN;
+    const uintptr_t mask = ~(uintptr_t)(page_sz - 1);
+    for (int i = 0; i < n_active; ++i) {
+        const int e = active_exps[i];
+        uintptr_t p0, p1, p2;
+        size_t l0, l1, l2;
+        resolve_role_addr(up_data,   stride, up_bytes,   e, &p0, &l0);
+        resolve_role_addr(gate_data, stride, gate_bytes, e, &p1, &l1);
+        resolve_role_addr(down_data, stride, down_bytes, e, &p2, &l2);
+        const uintptr_t addrs[3] = {
+            p0 & mask,
+            (p1 + l1 / 2) & mask,
+            (p2 + (l2 ? l2 - 1 : 0)) & mask,
+        };
+        bool all_in = true;
+        for (int p = 0; p < 3; ++p) {
+            unsigned char vec = 0;
+            if (::mincore(reinterpret_cast<void *>(addrs[p]), page_sz, &vec) != 0 || (vec & 1u) == 0) {
+                all_in = false;
+                break;
+            }
+        }
+        is_resident_out[i] = all_in ? 1 : 0;
+    }
+#else
+    (void)up_data; (void)up_bytes; (void)gate_data; (void)gate_bytes;
+    (void)down_data; (void)down_bytes; (void)stride; (void)active_exps;
+    for (int i = 0; i < n_active; ++i) is_resident_out[i] = 1;
+#endif
+}
+
+static bool os_probe_standby_warm_roles(
+        const void * up_data,   size_t up_bytes,
+        const void * gate_data, size_t gate_bytes,
+        const void * down_data, size_t down_bytes,
+        size_t stride,
+        const int * sample_exps, int n_samples,
+        uint64_t threshold_us) {
+    if (!up_data || !gate_data || !down_data || !sample_exps || n_samples <= 0 || threshold_us == 0) {
+        return false;
+    }
+    const uint64_t threshold_ns = threshold_us * 1000ULL;
+    for (int i = 0; i < n_samples; ++i) {
+        const int e = sample_exps[i];
+        uintptr_t p0, p1, p2;
+        size_t l0, l1, l2;
+        resolve_role_addr(up_data,   stride, up_bytes,   e, &p0, &l0);
+        resolve_role_addr(gate_data, stride, gate_bytes, e, &p1, &l1);
+        resolve_role_addr(down_data, stride, down_bytes, e, &p2, &l2);
+        if (l0 < 8 * DIO_ALIGN || l1 < 8 * DIO_ALIGN || l2 < 8 * DIO_ALIGN) return false;
+        const uint64_t t0 = os_now_ns();
+        (void)*reinterpret_cast<const volatile uint8_t *>(p0 + l0 / 4);
+        (void)*reinterpret_cast<const volatile uint8_t *>(p1 + (l1 / 8) * 5);
+        (void)*reinterpret_cast<const volatile uint8_t *>(p2 + (l2 / 8) * 7);
+        const uint64_t dt = os_now_ns() - t0;
+        if (dt > threshold_ns) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // Never touch the first/middle/last pages used for residency. Otherwise this
 // timing probe can itself make a streamed expert look resident on the next pass.
@@ -1109,8 +1245,15 @@ bool ggml_moe_dio_begin_layer(
 
     // 1) Batch 3-page residency probe (first, middle, last page per active expert)
     uint8_t is_resident[DIO_MAX_EXPERTS];
+    bool use_nib_probe = false;
+#if defined(GGML_USE_IQK_MULMAT)
+    use_nib_probe = (iqk_iq3s_nibble_enabled() != 0);
+#endif
     if (g.test_probe_fn) {
         g.test_probe_fn(base_ptr, stride, raw_len, active_exps, n_active, is_resident, g.test_user_data);
+    } else if (use_nib_probe) {
+        os_probe_residency_roles(up_data, up_bytes, gate_data, gate_bytes, down_data, down_bytes,
+                                 stride, active_exps, n_active, is_resident);
     } else {
         os_probe_residency(base_ptr, stride, raw_len, active_exps, n_active, is_resident);
     }
@@ -1180,7 +1323,10 @@ bool ggml_moe_dio_begin_layer(
         const uint64_t thresh_us = (uint64_t)g.cfg.standby_us;
         const bool is_standby = g.test_standby_fn
             ? g.test_standby_fn(base_ptr, stride, raw_len, sample_exps, n_samples, thresh_us, g.test_standby_ud)
-            : os_probe_standby_warm(base_ptr, stride, raw_len, sample_exps, n_samples, thresh_us);
+            : (use_nib_probe
+                ? os_probe_standby_warm_roles(up_data, up_bytes, gate_data, gate_bytes, down_data, down_bytes,
+                                              stride, sample_exps, n_samples, thresh_us)
+                : os_probe_standby_warm(base_ptr, stride, raw_len, sample_exps, n_samples, thresh_us));
         if (is_standby) {
             standby_skipped = true;
             sess.stats.layers_standby_skip += 1;

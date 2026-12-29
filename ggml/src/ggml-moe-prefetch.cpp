@@ -1,4 +1,7 @@
 #include "ggml-moe-prefetch.h"
+#if defined(GGML_USE_IQK_MULMAT)
+#include "iqk/iqk_mul_mat.h"
+#endif
 
 #if defined(__linux__)
 
@@ -551,6 +554,21 @@ struct win_async_prefetcher {
         }
     }
 
+    static void push_coalesced_range(const void * ptr, size_t len,
+                                     win_mem_range * ranges, ULONG_PTR & nr, ULONG_PTR max_nr) {
+        if (!ptr || len == 0) return;
+        if (nr > 0) {
+            auto & prev = ranges[nr - 1];
+            if ((const char *)prev.VirtualAddress + prev.NumberOfBytes == (const char *)ptr) {
+                prev.NumberOfBytes += len;
+                return;
+            }
+        }
+        if (nr < max_nr) {
+            ranges[nr++] = { const_cast<PVOID>(ptr), len };
+        }
+    }
+
     void exec_job(const win_prefetch_job & j) const {
         win_mem_range ranges[512];
         ULONG_PTR nr = 0;
@@ -562,6 +580,44 @@ struct win_async_prefetcher {
                                 (uintptr_t)j.gate_data > (uintptr_t)j.up_data &&
                                 (uintptr_t)j.down_data > (uintptr_t)j.gate_data &&
                                 (size_t)((uintptr_t)j.down_data - (uintptr_t)j.up_data) < j.up_sz);
+#if defined(GGML_USE_IQK_MULMAT)
+        if (iqk_iq3s_nibble_enabled() != 0) {
+            const size_t up_span   = is_packed ? (size_t)((uintptr_t)j.gate_data - (uintptr_t)j.up_data) : j.up_sz;
+            const size_t gate_span = is_packed ? (size_t)((uintptr_t)j.down_data - (uintptr_t)j.gate_data) : j.gate_sz;
+            const size_t down_span = is_packed ? (j.up_sz - (size_t)((uintptr_t)j.down_data - (uintptr_t)j.up_data)) : j.down_sz;
+            for (int i = 0; i < j.n_uniq && nr < 512; ++i) {
+                const size_t e = (size_t)j.uniq[i];
+                auto emit_role = [&](const char * base, size_t stride, size_t raw_span) {
+                    if (!base || raw_span == 0) return;
+                    const char * src = base + e * stride;
+                    size_t nib_sz = 0;
+                    if (const void * nib = iqk_iq3s_nibble_probe_ptr(src, &nib_sz)) {
+                        push_coalesced_range(nib, nib_sz, ranges, nr, 512);
+                    } else {
+                        push_coalesced_range(src, raw_span, ranges, nr, 512);
+                    }
+                };
+                if (is_packed) {
+                    emit_role(j.up_data,   j.up_sz,   up_span);
+                    emit_role(j.gate_data, j.gate_sz, gate_span);
+                    emit_role(j.down_data, j.down_sz, down_span);
+                } else if (j.kind == 1) {
+                    emit_role(j.down_data, j.down_sz, down_span);
+                } else if (j.kind == 2) {
+                    emit_role(j.up_data,   j.up_sz,   up_span);
+                    emit_role(j.gate_data, j.gate_sz, gate_span);
+                } else {
+                    emit_role(j.up_data,   j.up_sz,   up_span);
+                    emit_role(j.gate_data, j.gate_sz, gate_span);
+                    emit_role(j.down_data, j.down_sz, down_span);
+                }
+            }
+            if (nr > 0) {
+                fn(GetCurrentProcess(), nr, ranges, 0);
+            }
+            return;
+        }
+#endif
         if (is_packed) {
             append_merged_ranges(j.up_data, j.up_sz, j.uniq, j.n_uniq, ranges, nr, 512);
         } else if (j.kind == 1) {

@@ -5,7 +5,9 @@
 #include "ggml-impl.h"
 #include "iqk_mul_mat.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -14,8 +16,16 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <malloc.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define GGML_COMMON_IMPL_C
@@ -2248,52 +2258,209 @@ struct alignas(32) block_iq3_s_r4_nib {
 };
 static_assert(sizeof(block_iq3_s_r4_nib) == 544, "block_iq3_s_r4_nib size");
 
+// Read-only mmap sidecar binary format ("IQ3NIB01", GGML_IQ3S_NIB_PATH)
+struct Iq3NibFileHeader {
+    char     magic[8];     // "IQ3NIB01"
+    uint32_t version;      // 1
+    uint32_t n_entries;    // number of Iq3NibFileEntry records following header
+    uint32_t n_exp_max;    // max experts stored per tensor
+    uint32_t reserved0;
+    uint64_t total_bytes;  // expected file size in bytes
+    uint64_t reserved[4];
+};
+static_assert(sizeof(Iq3NibFileHeader) == 64, "Iq3NibFileHeader size");
+
+struct Iq3NibFileEntry {
+    char     name[56];       // exact ggml tensor name (e.g. "blk.20.ffn_up_exps.weight")
+    uint64_t nib_offset;     // byte offset in file to expert 0 (32-byte / 64-byte aligned)
+    uint64_t nib_stride_exp; // byte stride between experts (4096-byte aligned)
+    uint64_t nib_exp_bytes;  // byte size of one expert in block_iq3_s_r4_nib
+    uint32_t ne0;            // expected t->ne[0]
+    uint32_t ne1;            // expected t->ne[1]
+    uint32_t n_exp;          // number of experts stored for this tensor
+    uint32_t reserved;
+};
+static_assert(sizeof(Iq3NibFileEntry) == 96, "Iq3NibFileEntry size");
+
 struct Iq3sNibRange {
-    const char             * src_base;
-    const char             * src_end;
-    const block_iq3_s_r4_nib * dst_base;
+    const char * src_base;
+    const char * src_end;
+    size_t       src_stride_exp;
+    size_t       src_exp_bytes;
+    size_t       n_exp;
+    const char * nib_base;
+    size_t       nib_stride_exp;
+    size_t       nib_exp_bytes;
 };
 
-static constexpr int kMaxIq3sNibRanges = 256;
+struct Iq3sNibSidecar {
+    bool                    initialized = false;
+    bool                    ok          = false;
+    const char            * base        = nullptr;
+    size_t                  size        = 0;
+    uint32_t                n_entries   = 0;
+    int                     max_exp     = -1; // -1 = all stored experts
+    const Iq3NibFileEntry * entries     = nullptr;
+};
+
+static constexpr int         kMaxIq3sNibRanges = 256;
 static Iq3sNibRange          g_iq3s_nib_ranges[kMaxIq3sNibRanges];
 static std::atomic<int>      g_iq3s_nib_n{0};
 static std::mutex            g_iq3s_nib_mtx;
 static size_t                g_iq3s_nib_used_bytes = 0;
 static size_t                g_iq3s_nib_cap_bytes  = 0;
-static int                   g_iq3s_nib_enabled    = -1;
+static std::atomic<int>      g_iq3s_nib_enabled{-1};
+static Iq3sNibSidecar        g_iq3s_nib_sidecar;
 
-static inline const block_iq3_s_r4_nib * iqk_iq3s_nibble_lookup(const void * vx) {
+static bool iq3s_nib_open_sidecar_locked() {
+    if (g_iq3s_nib_sidecar.initialized) {
+        return g_iq3s_nib_sidecar.ok;
+    }
+    g_iq3s_nib_sidecar.initialized = true;
+
+    const char * path = std::getenv("GGML_IQ3S_NIB_PATH");
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    const char * max_e_env = std::getenv("GGML_IQ3S_NIB_MAX_EXP");
+    int max_exp = -1;
+    if (max_e_env && max_e_env[0] != '\0') {
+        max_exp = std::atoi(max_e_env);
+        if (max_exp <= 0) {
+            return false;
+        }
+    }
+
+    const char * base = nullptr;
+    size_t fsize = 0;
+#ifdef _WIN32
+    HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: failed to open sidecar '%s' (err=%lu)\n",
+                     path, (unsigned long)GetLastError());
+        return false;
+    }
+    LARGE_INTEGER li = {};
+    if (!GetFileSizeEx(hf, &li) || li.QuadPart < (LONGLONG)sizeof(Iq3NibFileHeader)) {
+        CloseHandle(hf);
+        std::fprintf(stderr, "iqk_iq3s_nibble: invalid sidecar size '%s'\n", path);
+        return false;
+    }
+    fsize = (size_t)li.QuadPart;
+    HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(hf);
+    if (!hm) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: CreateFileMapping failed for '%s' (err=%lu)\n",
+                     path, (unsigned long)GetLastError());
+        return false;
+    }
+    void * view = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hm);
+    if (!view) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: MapViewOfFile failed for '%s' (err=%lu)\n",
+                     path, (unsigned long)GetLastError());
+        return false;
+    }
+    base = (const char *)view;
+#else
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: failed to open sidecar '%s'\n", path);
+        return false;
+    }
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Iq3NibFileHeader)) {
+        ::close(fd);
+        return false;
+    }
+    fsize = (size_t)st.st_size;
+    void * view = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (view == MAP_FAILED) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: mmap failed for '%s'\n", path);
+        return false;
+    }
+    base = (const char *)view;
+#endif
+
+    const auto * hdr = (const Iq3NibFileHeader *)base;
+    if (std::memcmp(hdr->magic, "IQ3NIB01", 8) != 0 || hdr->version != 1 ||
+        hdr->total_bytes != (uint64_t)fsize || hdr->n_entries == 0 ||
+        sizeof(Iq3NibFileHeader) + (size_t)hdr->n_entries * sizeof(Iq3NibFileEntry) > fsize) {
+        std::fprintf(stderr, "iqk_iq3s_nibble: corrupt sidecar header '%s'\n", path);
+        return false;
+    }
+    const auto * entries = (const Iq3NibFileEntry *)(base + sizeof(Iq3NibFileHeader));
+    for (uint32_t i = 0; i < hdr->n_entries; ++i) {
+        const Iq3NibFileEntry & e = entries[i];
+        if (e.n_exp == 0 || e.nib_exp_bytes == 0 ||
+            (e.nib_offset & 31u) != 0 || (e.nib_stride_exp & 31u) != 0 ||
+            (e.nib_exp_bytes % sizeof(block_iq3_s_r4_nib)) != 0 ||
+            e.nib_stride_exp < e.nib_exp_bytes) {
+            std::fprintf(stderr, "iqk_iq3s_nibble: invalid entry %u in '%s'\n", i, path);
+            return false;
+        }
+        const uint64_t end_off = e.nib_offset + (uint64_t)(e.n_exp - 1) * e.nib_stride_exp + e.nib_exp_bytes;
+        if (end_off > (uint64_t)fsize) {
+            std::fprintf(stderr, "iqk_iq3s_nibble: entry %u out of bounds in '%s'\n", i, path);
+            return false;
+        }
+    }
+
+    g_iq3s_nib_sidecar.ok        = true;
+    g_iq3s_nib_sidecar.base      = base;
+    g_iq3s_nib_sidecar.size      = fsize;
+    g_iq3s_nib_sidecar.n_entries = hdr->n_entries;
+    g_iq3s_nib_sidecar.max_exp   = max_exp;
+    g_iq3s_nib_sidecar.entries   = entries;
+
+    std::fprintf(stderr, "iqk_iq3s_nibble: mapped sidecar '%s' (%.2f GiB, %u tensors, stored_exp=%u, max_exp=%d)\n",
+                 path, (double)fsize / (1024.0 * 1024.0 * 1024.0),
+                 hdr->n_entries, hdr->n_exp_max, max_exp > 0 ? max_exp : (int)hdr->n_exp_max);
+    return true;
+}
+
+static inline const block_iq3_s_r4_nib * iqk_iq3s_nibble_match_range(
+        const Iq3sNibRange & r, const char * p, size_t * out_exp_bytes) {
+    if (p < r.src_base || p >= r.src_end) return nullptr;
+    const size_t off = (size_t)(p - r.src_base);
+    const size_t exp_idx = off / r.src_stride_exp;
+    if (exp_idx >= r.n_exp) return nullptr;
+    const size_t in_exp_off = off - exp_idx * r.src_stride_exp;
+    if (in_exp_off >= r.src_exp_bytes) return nullptr;
+    if ((in_exp_off % sizeof(block_iq3_s_r4)) != 0) return nullptr;
+    if (out_exp_bytes) *out_exp_bytes = r.nib_exp_bytes;
+    return (const block_iq3_s_r4_nib *)(r.nib_base + exp_idx * r.nib_stride_exp)
+           + (in_exp_off / sizeof(block_iq3_s_r4));
+}
+
+static inline const block_iq3_s_r4_nib * iqk_iq3s_nibble_lookup_ex(const void * vx, size_t * out_exp_bytes) {
     const int n = g_iq3s_nib_n.load(std::memory_order_acquire);
     if (n == 0) return nullptr;
     const char * p = (const char *)vx;
     static thread_local int tl_hint[3] = { 0, 1, 2 };
     for (int h = 0; h < 3; ++h) {
-        int idx = tl_hint[h];
+        const int idx = tl_hint[h];
         if (idx >= 0 && idx < n) {
-            const Iq3sNibRange & r = g_iq3s_nib_ranges[idx];
-            if (p >= r.src_base && p < r.src_end) {
-                const size_t off = (size_t)(p - r.src_base);
-                if (off % sizeof(block_iq3_s_r4) == 0) {
-                    return r.dst_base + (off / sizeof(block_iq3_s_r4));
-                }
-                return nullptr;
+            if (const block_iq3_s_r4_nib * hit = iqk_iq3s_nibble_match_range(g_iq3s_nib_ranges[idx], p, out_exp_bytes)) {
+                return hit;
             }
         }
     }
     for (int i = 0; i < n; ++i) {
-        const Iq3sNibRange & r = g_iq3s_nib_ranges[i];
-        if (p >= r.src_base && p < r.src_end) {
+        if (const block_iq3_s_r4_nib * hit = iqk_iq3s_nibble_match_range(g_iq3s_nib_ranges[i], p, out_exp_bytes)) {
             tl_hint[2] = tl_hint[1];
             tl_hint[1] = tl_hint[0];
             tl_hint[0] = i;
-            const size_t off = (size_t)(p - r.src_base);
-            if (off % sizeof(block_iq3_s_r4) == 0) {
-                return r.dst_base + (off / sizeof(block_iq3_s_r4));
-            }
-            return nullptr;
+            return hit;
         }
     }
     return nullptr;
+}
+
+static inline const block_iq3_s_r4_nib * iqk_iq3s_nibble_lookup(const void * vx) {
+    return iqk_iq3s_nibble_lookup_ex(vx, nullptr);
 }
 
 static void iq3s_r4_convert_blocks_avx2(const block_iq3_s_r4 * src, block_iq3_s_r4_nib * dst, size_t n_blocks) {
@@ -5511,13 +5678,25 @@ extern "C" {
 
 int iqk_iq3s_nibble_enabled(void) {
 #if defined(__x86_64__) && defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
-    int v = g_iq3s_nib_enabled;
+    int v = g_iq3s_nib_enabled.load(std::memory_order_acquire);
     if (v < 0) {
-        const char * e = std::getenv("GGML_IQ3S_NIBBLE_MIB");
-        const int mib = (e && e[0] != '\0') ? std::atoi(e) : 0;
-        g_iq3s_nib_cap_bytes = (mib > 0) ? ((size_t)mib << 20) : 0;
-        v = (mib > 0) ? 1 : 0;
-        g_iq3s_nib_enabled = v;
+        std::lock_guard<std::mutex> lk(g_iq3s_nib_mtx);
+        v = g_iq3s_nib_enabled.load(std::memory_order_relaxed);
+        if (v < 0) {
+            const char * path = std::getenv("GGML_IQ3S_NIB_PATH");
+            const char * max_e_env = std::getenv("GGML_IQ3S_NIB_MAX_EXP");
+            const bool sidecar_req = (path && path[0] != '\0') &&
+                                     !(max_e_env && max_e_env[0] != '\0' && std::atoi(max_e_env) <= 0);
+            bool sidecar_ok = false;
+            if (sidecar_req) {
+                sidecar_ok = iq3s_nib_open_sidecar_locked();
+            }
+            const char * e = std::getenv("GGML_IQ3S_NIBBLE_MIB");
+            const int mib = (e && e[0] != '\0') ? std::atoi(e) : 0;
+            g_iq3s_nib_cap_bytes = (mib > 0) ? ((size_t)mib << 20) : 0;
+            v = (sidecar_ok || mib > 0) ? 1 : 0;
+            g_iq3s_nib_enabled.store(v, std::memory_order_release);
+        }
     }
     return v;
 #else
@@ -5525,10 +5704,20 @@ int iqk_iq3s_nibble_enabled(void) {
 #endif
 }
 
+const void * iqk_iq3s_nibble_probe_ptr(const void * src_ptr, size_t * out_bytes) {
+#if defined(__x86_64__) && defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
+    if (!src_ptr) return nullptr;
+    return (const void *)iqk_iq3s_nibble_lookup_ex(src_ptr, out_bytes);
+#else
+    (void)src_ptr;
+    (void)out_bytes;
+    return nullptr;
+#endif
+}
+
 void iqk_iq3s_nibble_register(const struct ggml_tensor * t) {
 #if defined(__x86_64__) && defined(__AVX2__) && !defined(HAVE_FANCY_SIMD) && !defined(HAVE_VNNI256)
     if (!iqk_iq3s_nibble_enabled() || !t || t->type != GGML_TYPE_IQ3_S_R4 || !t->data) return;
-    if (!ggml_is_contiguous(t)) return;
 
     const char * src_base = (const char *)t->data;
     const int n_cur = g_iq3s_nib_n.load(std::memory_order_acquire);
@@ -5542,6 +5731,54 @@ void iqk_iq3s_nibble_register(const struct ggml_tensor * t) {
     for (int i = 0; i < n_chk; ++i) {
         if (g_iq3s_nib_ranges[i].src_base == src_base) return;
     }
+
+    // Path 1: Read-only mmap sidecar (supports both contiguous AND Expert-Pack strided tensors!)
+    if (g_iq3s_nib_sidecar.ok && t->name[0] != '\0') {
+        for (uint32_t ei = 0; ei < g_iq3s_nib_sidecar.n_entries; ++ei) {
+            const Iq3NibFileEntry & fe = g_iq3s_nib_sidecar.entries[ei];
+            if (std::strncmp(fe.name, t->name, sizeof(fe.name)) != 0) continue;
+
+            if ((uint32_t)t->ne[0] != fe.ne0 || (uint32_t)t->ne[1] != fe.ne1 || t->ne[2] <= 0) {
+                std::fprintf(stderr, "iqk_iq3s_nibble: shape mismatch for '%s'\n", t->name);
+                return;
+            }
+            const size_t row_bytes = ggml_row_size(GGML_TYPE_IQ3_S_R4, t->ne[0]);
+            if ((size_t)t->nb[1] != row_bytes) return;
+            const size_t src_exp_bytes = row_bytes * (size_t)t->ne[1];
+            if (src_exp_bytes == 0 || (src_exp_bytes % sizeof(block_iq3_s_r4)) != 0) return;
+            const size_t expect_nib_bytes = (src_exp_bytes / sizeof(block_iq3_s_r4)) * sizeof(block_iq3_s_r4_nib);
+            if (expect_nib_bytes != (size_t)fe.nib_exp_bytes) return;
+
+            size_t n_exp = std::min<size_t>((size_t)t->ne[2], (size_t)fe.n_exp);
+            if (g_iq3s_nib_sidecar.max_exp > 0) {
+                n_exp = std::min<size_t>(n_exp, (size_t)g_iq3s_nib_sidecar.max_exp);
+            }
+            if (n_exp == 0) return;
+
+            const size_t src_stride_exp = (t->ne[2] > 1) ? (size_t)t->nb[2] : src_exp_bytes;
+            if (src_stride_exp < src_exp_bytes) return;
+
+            g_iq3s_nib_ranges[n_chk] = {
+                src_base,
+                src_base + (n_exp - 1) * src_stride_exp + src_exp_bytes,
+                src_stride_exp,
+                src_exp_bytes,
+                n_exp,
+                g_iq3s_nib_sidecar.base + fe.nib_offset,
+                (size_t)fe.nib_stride_exp,
+                (size_t)fe.nib_exp_bytes,
+            };
+            g_iq3s_nib_n.store(n_chk + 1, std::memory_order_release);
+            if ((n_chk + 1) == (int)g_iq3s_nib_sidecar.n_entries) {
+                std::fprintf(stderr, "iqk_iq3s_nibble: bound all %d sidecar tensors (n_exp=%zu, zero RAM alloc)\n",
+                             n_chk + 1, n_exp);
+            }
+            return;
+        }
+    }
+
+    // Path 2: Runtime RAM cache fallback (GGML_IQ3S_NIBBLE_MIB > 0; contiguous tensors only)
+    if (g_iq3s_nib_cap_bytes == 0 || !ggml_is_contiguous(t)) return;
 
     const size_t src_bytes = ggml_nbytes(t);
     if (src_bytes == 0 || (src_bytes % sizeof(block_iq3_s_r4)) != 0) return;
@@ -5570,7 +5807,11 @@ void iqk_iq3s_nibble_register(const struct ggml_tensor * t) {
     auto * dst_blocks = (block_iq3_s_r4_nib *)mem;
     iq3s_r4_convert_blocks_avx2((const block_iq3_s_r4 *)src_base, dst_blocks, n_blocks);
 
-    g_iq3s_nib_ranges[n_chk] = { src_base, src_base + src_bytes, dst_blocks };
+    g_iq3s_nib_ranges[n_chk] = {
+        src_base, src_base + src_bytes,
+        src_bytes, src_bytes, 1,
+        (const char *)dst_blocks, dst_bytes, dst_bytes
+    };
     g_iq3s_nib_used_bytes += dst_bytes;
     g_iq3s_nib_n.store(n_chk + 1, std::memory_order_release);
 
