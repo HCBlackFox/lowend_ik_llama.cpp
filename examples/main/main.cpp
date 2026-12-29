@@ -859,10 +859,23 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            for (int i = 0; i < (int) embd.size(); i += params.n_batch) {
+            if (embd_is_prompt && !embd.empty()) {
+                llama_ridgefill_set_prompt_bounds(0, n_past + (int32_t) embd.size());
+            }
+            const int32_t rf_fill_start = embd_is_prompt ? llama_ridgefill_get_fill_start(0) : 0;
+            const int32_t rf_fill_end   = embd_is_prompt ? llama_ridgefill_get_fill_end(0) : 0;
+
+            for (int i = 0; i < (int) embd.size(); ) {
                 int n_eval = (int) embd.size() - i;
                 if (n_eval > params.n_batch) {
                     n_eval = params.n_batch;
+                }
+                if (rf_fill_end > 0) {
+                    if (rf_fill_start > 0 && n_past < rf_fill_start && n_past + n_eval > rf_fill_start) {
+                        n_eval = rf_fill_start - n_past;
+                    } else if (n_past < rf_fill_end && n_past + n_eval > rf_fill_end) {
+                        n_eval = rf_fill_end - n_past;
+                    }
                 }
 
                 LOG("eval: %s\n", LOG_TOKENS_TOSTR_PRETTY(ctx, embd).c_str());
@@ -884,7 +897,8 @@ int main(int argc, char ** argv) {
                     const bool sparse_logits = llama_model_is_qwen4exp(model) &&
                             params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
                     for (int j = 0; j < n_eval; ++j) {
-                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, !sparse_logits || j == n_eval - 1);
+                        const bool is_last_prompt_tok = (i + j == (int) embd.size() - 1);
+                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, !sparse_logits || is_last_prompt_tok);
                     }
                 } else {
                     batch = llama_batch_get_one(&embd[i], n_eval, n_past, 0);
@@ -925,6 +939,7 @@ int main(int argc, char ** argv) {
                 }
 
                 n_past += n_eval;
+                i += n_eval;
 
                 LOG("n_past = %d\n", n_past);
                 // Display total tokens alongside total time

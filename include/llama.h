@@ -1793,6 +1793,12 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             const char * fname_out,
             const llama_model_quantize_params * params);
 
+    // RidgeFill (arXiv:2611.09709) prompt fill-region bounds [fill_start, fill_end).
+    // Safe no-ops when GGML_RIDGEFILL_PATH is unset.
+    LLAMA_API void    llama_ridgefill_set_prompt_bounds(int32_t seq_id, int32_t n_prompt_tokens);
+    LLAMA_API int32_t llama_ridgefill_get_fill_start(int32_t seq_id);
+    LLAMA_API int32_t llama_ridgefill_get_fill_end(int32_t seq_id);
+
 #ifdef __cplusplus
 }
 #endif

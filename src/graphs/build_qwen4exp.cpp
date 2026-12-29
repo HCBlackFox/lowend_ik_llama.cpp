@@ -1004,15 +1004,43 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
     }
 
-    // RidgeFill (arXiv:2611.09709): opt-in prefix prefill late-layer cache fill & calibration.
+    // RidgeFill v2 (arXiv:2611.09709): opt-in prefix prefill late-layer cache fill, calibration & eval.
     const bool rf_supported = !is_mtp && !lctx.dflash.capture && model.split_mode != LLAMA_SPLIT_MODE_GRAPH;
-    const bool cal_ridgefill = rf_supported && llama_ridgefill_cal_enabled() && n_tokens >= 16;
-    const bool use_ridgefill = rf_supported && !cal_ridgefill &&
-            llama_ridgefill_should_fill_ubatch(is_mtp, n_tokens, n_outputs, n_embd, n_layer_end);
-    const int32_t rf_split = (use_ridgefill || cal_ridgefill)
+    const bool cal_ridgefill  = rf_supported && llama_ridgefill_cal_enabled() && n_tokens >= 16;
+    const bool eval_ridgefill = rf_supported && !cal_ridgefill && llama_ridgefill_eval_enabled() && n_tokens >= 16;
+
+    int32_t rf_pos_min = 0;
+    int32_t rf_pos_max = 0;
+    int32_t rf_seq_id  = 0;
+    bool    rf_same_seq = true;
+    if (batch.pos != nullptr && n_tokens > 0) {
+        rf_pos_min = batch.pos[0];
+        rf_pos_max = batch.pos[0];
+        for (int32_t i = 1; i < n_tokens; ++i) {
+            if (batch.pos[i] < rf_pos_min) rf_pos_min = batch.pos[i];
+            if (batch.pos[i] > rf_pos_max) rf_pos_max = batch.pos[i];
+        }
+    }
+    if (batch.seq_id != nullptr && n_tokens > 0) {
+        rf_seq_id = batch.seq_id[0][0];
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            if ((batch.n_seq_id && batch.n_seq_id[i] != 1) || batch.seq_id[i][0] != rf_seq_id) {
+                rf_same_seq = false;
+                break;
+            }
+        }
+    }
+
+    const bool use_ridgefill = rf_supported && !cal_ridgefill && !eval_ridgefill &&
+            llama_ridgefill_should_fill_ubatch(
+                    is_mtp, n_tokens, n_outputs, n_embd, hc, n_layer_end,
+                    rf_pos_min, rf_pos_max, rf_seq_id, rf_same_seq);
+    const bool rf_4stream = llama_ridgefill_uses_4stream();
+    const int32_t rf_split = (use_ridgefill || cal_ridgefill || eval_ridgefill)
             ? llama_ridgefill_split_layer(n_layer_end)
             : n_layer_end;
-    ggml_tensor * rf_h_split = nullptr;
+    ggml_tensor * rf_shape_ref = nullptr;
+    ggml_tensor * rf_h_split   = nullptr;
     ggml_tensor * rf_last_pred = nullptr;
 
     auto store_ridgefill_state = [&](ggml_tensor * input, int il) {
@@ -1044,9 +1072,9 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
 
         if (use_ridgefill && il > rf_split) {
-            // Predict layer `il` sequence-mixer input from h_S via int8 ridge map, update only caches,
-            // and skip attention output, HC combine, and the entire MoE FFN.
-            ggml_tensor * cur_pred = llama_ridgefill_build_project(ctx0, rf_h_split, il);
+            // Predict layer `il` sequence-mixer input from h_S (4-stream res_hc in v2, 1-stream cur in v1),
+            // update only caches, and skip attention output, HC combine, and the entire MoE FFN.
+            ggml_tensor * cur_pred = llama_ridgefill_build_project(ctx0, rf_shape_ref, rf_h_split, il);
             cb(cur_pred, "rf_pred", il);
 
             if (hparams.is_ple(il)) {
@@ -1068,16 +1096,37 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                     kv_self.s_l[il], ple_reset_state, ple_reset_pos, n_embd, n_tokens, il, cb, per_step_ple, shared_ple_emb);
         }
 
+        if ((cal_ridgefill || (eval_ridgefill && rf_4stream)) && il == rf_split) {
+            // Capture all 4 Gated Residual streams entering split layer S: [4 * n_embd, n_tokens] F32.
+            ggml_tensor * hc_c = ggml_is_contiguous(res_hc) ? res_hc : ggml_cont(ctx0, res_hc);
+            ggml_tensor * hc_flat = ggml_reshape_2d(ctx0, hc_c, hc * n_embd, n_tokens);
+            hc_flat = cal_ridgefill
+                    ? llama_ridgefill_build_cal_tap(ctx0, hc_flat, il, rf_split, n_layer_end)
+                    : llama_ridgefill_build_eval_tap(ctx0, hc_flat, il, rf_split, n_layer_end);
+            ggml_build_forward_expand(gf, hc_flat);
+        }
+
         ggml_tensor * cur = qwen4exp_hc_mix(ctx0, lctx, gf, hparams, res_hc,
                 model.layers[il].hc_attn_norm, model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,   model.layers[il].hc_attn_inject,
                 &inject, n_embd, il, cb);
-        if (cal_ridgefill && il >= rf_split) {
+        if (cal_ridgefill && il > rf_split) {
             cur = llama_ridgefill_build_cal_tap(ctx0, cur, il, rf_split, n_layer_end);
+        } else if (eval_ridgefill && (il > rf_split || (!rf_4stream && il == rf_split))) {
+            cur = llama_ridgefill_build_eval_tap(ctx0, cur, il, rf_split, n_layer_end);
         }
         if (use_ridgefill && il == rf_split) {
-            // Layer `rf_split` already has exact h_S: update its cache only and skip its FFN.
-            rf_h_split = cur;
+            // Layer `rf_split` already has exact res_hc & cur: update its cache only and skip its FFN.
+            rf_shape_ref = cur;
+            if (rf_4stream) {
+                ggml_tensor * hc_c = ggml_is_contiguous(res_hc) ? res_hc : ggml_cont(ctx0, res_hc);
+                ggml_tensor * hc_flat = ggml_reshape_2d(ctx0, hc_c, hc * n_embd, n_tokens);
+                rf_h_split = llama_ridgefill_build_quantize(ctx0, hc_flat);
+                cb(rf_h_split, "rf_h_split_q", il);
+                ggml_build_forward_expand(gf, rf_h_split);
+            } else {
+                rf_h_split = cur;
+            }
             store_ridgefill_state(cur, il);
             continue;
         }

@@ -156,3 +156,53 @@ from using more calibration data.
 Local artifacts under `build_ridgefill/cal32/` include `fit.log`, `projection.csv`,
 `server_results.csv` and the PowerShell runners. The SHA-256 of the large map is
 `0234348ad2f9c7e53eb547d97e16129dcf0df2b0d14f9c23d435d981e1c30cc6`.
+
+---
+
+## RidgeFill v2: 4-Stream Hyper-Connections, Split 20/40, Block-32 `Q8_0_R8`, and Exact Tail
+
+Auditing the paper (arXiv:2611.09709, §2.2 & §5 *Qwen3.8-Flash-Next*) identified why RFIL v1 failed exact needle recall:
+1. **Collapsed 1-stream input (`2048`) vs. 4-stream `res_hc` (`8192`):** Qwen4Exp uses 4 parallel Gated Residual streams (`hc = 4`). Tapping `cur` *after* layer 16's `hc_attn_mix` discarded 75% of the residual state. RFIL v2 captures all 4 streams entering split layer $S$ (`d_in = 8192 -> d_out = 2048`).
+2. **Split depth `16/40` (40%) vs. `20/40` (50%):** Matching Flash-Next's 50% split (`24/48`) keeps 5 of 10 QSA sparse-attention layers exact.
+3. **Block-32 `Q8_0` → native `Q8_0_R8` (`iqk_mul_mat`):** Replaces per-row int8 scales and FP32 dot loops with portable block-32 `Q8_0` on disk (`323.1 MiB` for 19 maps at split 20), repacked to `Q8_0_R8` on load and executed via AVX2 integer `iqk_mul_mat` (quantizing `h_S` once per ubatch across all 19 late layers).
+4. **Configurable exact tail & prompt bounds:** Added `GGML_RIDGEFILL_TAIL` (default `2048`), `GGML_RIDGEFILL_HEAD` (default `0`), `GGML_RIDGEFILL_MIN_PROMPT`, and clean batch-boundary splits in `server-context.cpp` and `main.cpp`, plus `GGML_RIDGEFILL_EVAL_PATH` for exact held-out L2/cosine auditing and multi-threaded AVX2 calibration (`GGML_RIDGEFILL_CAL_STRIDE`).
+
+Legacy RFIL v1 files remain loadable. Because a v2 `8192 -> 2048` projector is `323.1 MiB` (above GitHub's 100 MiB file limit), calibrate locally with `GGML_RIDGEFILL_CAL=1 GGML_RIDGEFILL_SPLIT=20` rather than committing the `.bin`.
+
+### Desktop measurements (i7-9700KF 70W TDP, 32 GB DDR4-2800, `-t 7 -tb 7 -b 512 -ub 512`, `High`, `temp=0`)
+
+Calibrated on 42,073 tokens across 12 diverse windows (raw + ChatML C++, Python, docs, TypeScript, math, JSON/SQL, prose, QA; strictly excluding evaluation files).
+
+**Held-out projection accuracy** (1,644 tokens of `src/graphs/build_qwen4exp.cpp`):
+- RFIL v1 (`1-stream 2048`, `S=16`): `rel_L2 = 0.8163`, `cos = 0.6034` (QSA layer 35: `cos = 0.5105`)
+- RFIL v2 (`4-stream 8192`, `S=20`, `Q8_0`): **`rel_L2 = 0.7476`**, **`cos = 0.6928`** (QSA layer 35: **`cos = 0.6805`**, `+0.170`)
+
+**Filled-region 7.1K needle recall & PP speed** (5-digit needles `42719` & `80536` planted deep in the filled prefix):
+
+| Mode | 1.5K PP (`1,499` tok) | 7.1K PP (`7,142` tok) | vs Exact | N1 (`42719`) | N2 (`80536`) |
+|---|---:|---:|---:|---|---|
+| `Exact` (`-ub 512`) | `85.66` *(cold)* | `82.02 t/s` | `1.00×` | `42719` | `80536` |
+| `RFv1_T2048` (1-stream `S16`) | `94.60` *(bypass)* | `105.22 t/s` | `1.28×` | `248305` (fail) | `541925` (fail) |
+| `RFv2_T2048` (4-stream `S20`) | `94.74` *(bypass)* | `103.47 t/s` | `1.26×` | **`42719`** | **`80536`** |
+| `RFv2_T1024` (4-stream `S20`) | `103.23 t/s` | `109.77 t/s` | `1.34×` | **`42719`** | **`80536`** |
+| `RFv2_T256` (4-stream `S20`) | `121.66 t/s` | `115.37 t/s` | `1.41×` | **`42719`** | **`80536`** |
+| `ExFold` (`P_PP=4`, no RF) | `108.88 t/s` | `93.50 t/s` | `1.14×` | `42719` | `80536` |
+
+On a 13.5K 4-needle + 5K 4-hop variable-tracing + 5K injected-bug code comprehension stress test, pure `RFv2_T2048` (`105.0 t/s`, `+34%`) and `RFv2_T512` (`110.2 t/s`, `+41%`) passed every task (including verbatim code/comment recall), whereas double-stacking `ExFold (P_PP=4)` + `RFv2` (`117.6–119.5 t/s`, `+50–53%`) broke the 4-hop chain and introduced minor identifier drift. Do not stack `ExFold P_PP=4` on top of RidgeFill.
+
+### Full-248K-Vocab KL / ΔPPL / Top-1 Comparison (RidgeFill v2 vs. ExFold)
+
+Measured on 128 teacher-forced continuation positions (2 held-out 4,536-token docs: `build_qwen4exp.cpp` + `PP_RESEARCH.md`, MTP off, full 248K vocab):
+
+| Mode | 4.5K PP | vs Exact | Top-1 Agreement | Median KL | Mean KL | p95 KL | ΔNLL | ΔPPL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Exact` | `82.96 t/s` | `1.00×` | `100.0%` (`128/128`) | `0.0000` | `0.0000` | `0.0000` | `+0.0000` | `+0.00%` |
+| `ExFold_PP6` (`P_PP=6`, exact TG) | `89.46 t/s` | `1.08×` | `93.8%` (`120/128`) | `0.0169` | `0.1170` | `0.5492` | `+0.0216` | `+2.18%` |
+| `ExFold_PP4` (`P_PP=4`, exact TG) | `94.88 t/s` | `1.14×` | `89.1%` (`114/128`) | `0.0318` | `0.2114` | `1.0178` | `+0.1343` | `+14.37%` |
+| `ExFold_PP4_TG6` (`P_PP=4, P_TG=6, T0=0`) | `93.93 t/s` | `1.13×` | `87.5%` (`112/128`) | `0.0397` | `0.2450` | `1.0095` | `+0.1527` | `+16.49%` |
+| `RFv2_T2048` (4-stream `S20`) | `101.53 t/s` | `1.25×` | `89.8%` (`115/128`) | `0.0303` | `0.1747` | `0.7210` | `+0.0508` | `+5.21%` |
+| `RFv2_T1024` (4-stream `S20`) | `114.33 t/s` | `1.40×` | `90.6%` (`116/128`) | `0.0427` | `0.2131` | `0.9144` | `+0.0421` | `+4.30%` |
+| `RFv2_T512` (4-stream `S20`) | `123.89 t/s` | `1.49×` | `89.1%` (`114/128`) | `0.0538` | `0.2302` | `1.1829` | `+0.0306` | `+3.11%` |
+| `RFv2_T256` (4-stream `S20`) | `127.87 t/s` | `1.54×` | `85.2%` (`109/128`) | `0.0626` | `0.2609` | `1.2083` | `+0.0355` | `+3.61%` |
+
+**Honest takeaway:** Even with v2 fixing needle recall and outperforming `ExFold_PP4` on both PP speed (`114–124` vs `94.9 t/s`) and perplexity (`+3.1–4.3%` vs `+14.4%` ΔPPL), **`~90%` Top-1 agreement is still a real lossy tradeoff** (not near-lossless), costing `+323 MiB` RAM. Keep RidgeFill strictly opt-in and OFF by default.

@@ -4611,6 +4611,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 int32_t ga_w = slot.ga_w;
                 const int32_t prompt_batch_i0 = batch.n_tokens;
 
+                // Inform RidgeFill of the exact prompt length so exact tail/head bounds are enforced.
+                const int32_t rf_total_prompt = (int32_t) system_tokens.size() + slot.n_prompt_tokens;
+                llama_ridgefill_set_prompt_bounds(slot.id, rf_total_prompt);
+                const int32_t rf_fill_start = llama_ridgefill_get_fill_start(slot.id);
+                const int32_t rf_fill_end   = llama_ridgefill_get_fill_end(slot.id);
+
                 // add prompt tokens for processing in the current batch
                 // TODO: the self-extend stuff here is a mess - simplify and/or abstract it somehow
                 while (slot.n_past_prompt < slot.n_prompt_tokens && batch.n_tokens < n_batch) {
@@ -4647,6 +4653,9 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         }
                     }
                     if (slot.do_checkpoint || slot.do_rewind_chekpoint) {
+                        break;
+                    }
+                    if (rf_fill_end > 0 && ((rf_fill_start > 0 && p0 + 1 == rf_fill_start) || p0 + 1 == rf_fill_end)) {
                         break;
                     }
                 }

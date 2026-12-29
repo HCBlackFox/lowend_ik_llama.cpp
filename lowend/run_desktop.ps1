@@ -18,6 +18,9 @@ param(
     [switch]$Fast,
     [switch]$Fast48k,
     [switch]$DynMtp,
+    [switch]$RidgeFill,
+    [string]$RidgeFillPath = "",
+    [int]$RidgeFillTail = 1024,
     [switch]$NoPromptCache
 )
 
@@ -37,6 +40,10 @@ Modes:
   -Fast                 ExFold + lenient MTP accept (p=0.50, replaces destructive -ser).
   -Fast48k              Shrink target vocab shortlist from 64k to 48k (ignored if -FullVocab).
   -DynMtp               Dynamic MTP drafting (mtp:n_max=5,p_min=0.70, dyn_base=3, dyn_p=0.90).
+  -RidgeFill            Opt-in lossy RidgeFill v2 long-prompt PP (+34-49% PP, ~90% Top-1, +323 MiB RAM;
+                        requires a local v2 projector .bin, disables ExFold P_PP automatically).
+  -RidgeFillPath <path> Override path to RidgeFill v2 .bin projector.
+  -RidgeFillTail <int>  Exact suffix tail length in tokens for -RidgeFill (default: $RidgeFillTail).
 
 Options:
   -Help, -h             Show this help message and exit.
@@ -136,12 +143,35 @@ $env:GGML_MTP_EXPS_TYPE = ""
 $env:GGML_MTP_EXPERT_USED = "0"
 $env:GGML_WIN_PREWARM_HOT = "0"
 
+$UseRidgeFill = ($RidgeFill -and -not $Lossless)
+if ($UseRidgeFill) {
+    if ($RidgeFillPath -eq "") {
+        foreach ($cand in @(
+            (Join-Path $LowendDir "calibration\qwen4_rf_v2_s20_32k.bin"),
+            (Join-Path $RepoRoot "desktop_opt\rf_v2_cal\qwen4_rf_v2_s20_32k.bin")
+        )) {
+            if (Test-Path $cand) { $RidgeFillPath = $cand; break }
+        }
+    }
+    if ($RidgeFillPath -eq "" -or -not (Test-Path $RidgeFillPath)) {
+        Write-Error "RidgeFill v2 projector not found. Calibrate locally (see lowend\RIDGEFILL.md) or pass -RidgeFillPath."
+        exit 1
+    }
+    $env:GGML_RIDGEFILL_PATH   = $RidgeFillPath
+    $env:GGML_RIDGEFILL_MIN_UB = "64"
+    $env:GGML_RIDGEFILL_TAIL   = "$RidgeFillTail"
+    $env:GGML_RIDGEFILL_HEAD   = "0"
+    Write-Host "RidgeFill v2 enabled (opt-in lossy PP, tail=$RidgeFillTail, map=$RidgeFillPath)" -ForegroundColor Yellow
+} else {
+    Remove-Item Env:GGML_RIDGEFILL_PATH, Env:GGML_RIDGEFILL_TAIL, Env:GGML_RIDGEFILL_HEAD, Env:GGML_RIDGEFILL_MIN_UB, Env:GGML_RIDGEFILL_MIN_PROMPT -ErrorAction SilentlyContinue
+}
+
 $ExFoldTable = Join-Path $LowendDir "calibration\qwen4_exfold.bin"
 if (-not (Test-Path $ExFoldTable)) { $ExFoldTable = Join-Path $RepoRoot "desktop_opt\qwen4_exfold.bin" }
 $UseExFold = (($ExFold -or $Fast) -and -not $Lossless -and (Test-Path $ExFoldTable))
 if ($UseExFold) {
     $env:GGML_EXFOLD_PATH       = $ExFoldTable
-    $env:GGML_EXFOLD_P_PP       = "4"
+    $env:GGML_EXFOLD_P_PP       = if ($UseRidgeFill) { "0" } else { "4" }
     $env:GGML_EXFOLD_P_TG       = "6"
     $env:GGML_EXFOLD_D_PP       = "0"
     $env:GGML_EXFOLD_D_TG       = "18"
@@ -152,7 +182,7 @@ if ($UseExFold) {
     $env:GGML_EXFOLD_MAX_LOSS   = "0.99"
     $env:GGML_EXFOLD_DROP_ONLY  = "0"
     $env:GGML_EXFOLD_STATS      = "0"
-    Write-Host "ExFold enabled (P_PP=4, P_TG=6, D_TG=18, table=$ExFoldTable)" -ForegroundColor Cyan
+    Write-Host "ExFold enabled (P_PP=$($env:GGML_EXFOLD_P_PP), P_TG=6, D_TG=18, table=$ExFoldTable)" -ForegroundColor Cyan
 } else {
     Remove-Item Env:GGML_EXFOLD_PATH -ErrorAction SilentlyContinue
 }
@@ -240,8 +270,8 @@ $ikArgs = @(
     "-ctk", "q8_KV"
     "-ctv", "q8_0"
     "-ictk", "q8_0"
-    "-b", "256"
-    "-ub", "128"
+    "-b", $(if ($UseRidgeFill) { "512" } else { "256" })
+    "-ub", $(if ($UseRidgeFill) { "512" } else { "128" })
     "-wgt", "8"
     "-amb", "128"
     "--threads-http", "2"
