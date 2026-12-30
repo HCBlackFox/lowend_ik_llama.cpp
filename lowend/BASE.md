@@ -66,6 +66,28 @@ Held-out `build_qwen4exp.cpp` + `lowend/PP_RESEARCH.md` (`48` wave-ends, `n_prob
 - **Adaptive Energy-Floor TG (`E=0.97, L4..35`)** strictly dominates fixed `M=20`: cuts **2.6× more unique experts (`-13.0%` vs `-5.0%`)**, lowers `MeanKL` by `33%` (`0.0644`) & `p95KL` by `39%` (`0.2481`), keeps identical Code MTP acceptance (`76.6%` vs `76.5%`), and scales even harder on 16 GB NVMe laptops where skipped experts avoid SSD reads.
 - **`GGML_EXFOLD_PP_PROTECT=16`** cut `ExFold_PP4` KL by **3×** (`0.211 → 0.0653`, `ΔPPL +0.79%`) and is now enabled by default for `-ExFold` and `-Base`.
 
+### D. B1 Head+Tail+Control Protected Adaptive BASE-PP (`arXiv:2610.22454`, Laptop Ryzen 7 5700U 16 GB)
+Replacing per-ubatch `PP_PROTECT=16` with absolute-position **Head (`GGML_EXFOLD_PP_HEAD=32`) + Tail (`GGML_EXFOLD_PP_TAIL=32` before logits) + Control-Token (`GGML_EXFOLD_PP_CTRL=1`, `[t-1..t+2]` around `<|im_start|>`/`<|im_end|>`)**, separate PP layer range (`GGML_EXFOLD_PP_MIN_LAYER` / `GGML_EXFOLD_PP_MAX_LAYER`), and optional unprotected batch expert pool cap (`GGML_EXFOLD_BASE_PP_D`):
+
+#### Held-Out 3,007-Token C++ Code (`build_qwen4exp.cpp`, 64-token teacher-forced `n_probs=256`, full vocab) & 2,788-Token 3-Needle QA
+| Config | Code PP (3,007t) | vs Exact | Top-1 (64) | MeanKL | MedKL | p95KL | 3-Needle QA |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Exact** | `76.21 t/s` | `+0.0%` | **64/64** (100.0%) | `0.0000` | `0.0000` | `0.0000` | `3/3` |
+| `BASE_OLD` (`E=0.85, L4..35, prot=16`) | `78.47 t/s` | `+3.0%` | 59/64 (92.2%) | `0.0590` | `0.0001` | `0.3289` | `3/3` |
+| **`-Base` B1 Balanced** (`E=0.72, k=1..8, L2..37, Head32/Tail32/Ctrl`) | **`95.82 t/s`** | **`+25.7%`** | **62/64 (96.9%)** | **`0.0222`** *(2.66× lower)* | `0.0002` | **`0.1471`** *(2.24× lower)* | **`3/3`** |
+| **`-Base -Fast` B1** (`E=0.50, k=1..6, D=80, L1..38, Q7=1`) | **`104.80 t/s`** | **`+37.5%`** | 58/64 (90.6%) | `0.1188` | `0.0008` | `0.5782` | **`3/3`** |
+| `B1_MAX` (`E=0.45, k=1..5, D=64, L1..38, Q7=1`) | **`108.60 t/s`** | **`+42.5%`** | 57/64 (89.1%) | `0.1146` | `0.0017` | `0.7622` | **`3/3`** |
+
+*Ablation note:* Turning on ExFold `s*` scalar folding inside `BASE-PP` (`GGML_EXFOLD_BASE_PP_FOLD=1`) degraded `MeanKL` (`0.645 → 1.049`) and `ΔPPL` (`+1.5% → +77%`) on `qwen4_epack`, so `GGML_EXFOLD_BASE_PP_FOLD=0` is kept default.
+
+#### Official 7-Prompt Laptop Suite (`9,166` PP tok + `896` TG tok, Ryzen 7 5700U 16 GB, `DIO=1`)
+| Mode | `pp2k` Cold / Warm | `pp_code` / `qa2k` | **Comb. 4× PP** | `tg128` / `tg512` / `tg256` | **Comb. TG** | Peak Commit | `QA` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Default Lossless (`5c19b264`) | `72.91` / `94.89` | `71.44` / `75.61` | `77.89 t/s` | `18.34` / `18.77` / `16.92` | `18.14 t/s` | `834.6 MiB` | Pass |
+| Old `-Base` (`E=0.85, L4..35`) | `88.52` / `100.52` | `86.44` / `88.06` | `90.72 t/s` | `19.18` / `18.57` / `16.96` | `18.16 t/s` | `875.3 MiB` | Pass |
+| **NEW `-Base` (B1 Balanced)** | **`94.12` / `103.84`** | **`95.26` / `97.26`** | **`97.53 t/s` (+25.2%)** | **`20.38` / `19.19` / `17.94`** | **`18.97 t/s` (+4.5%)** | `876.1 MiB` | **Pass** |
+| **NEW `-Base -Fast` (B1 Fast)** | **`105.75` / `117.73`** | **`106.46` / `114.80`** | **`110.90 t/s` (+42.4%)** | **`19.32` / `20.25` / `18.45`** | **`19.57 t/s` (+7.9%)** | `875.4 MiB` | **Pass** |
+
 ---
 
 ## 3. Rejected / Archived Research Notes (Do Not Re-Implement)

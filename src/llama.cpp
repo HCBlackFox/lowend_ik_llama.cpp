@@ -43,6 +43,7 @@
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
+#include "ggml-exfold.h"
 #include "../ggml/src/iqk/iqk_mul_mat.h"
 
 #include <cmath>
@@ -9727,6 +9728,63 @@ static int llama_decode_internal(
                     single_seq;
             if (!deltalog_batch) {
                 lctx.kv_self.deltalog_flush_all();
+            }
+        }
+        // Build optional absolute Head+Tail+Control protection mask for ExFold / BASE PP (arXiv:2610.22454)
+        if (ggml_exfold_is_enabled()) {
+            static const int pp_head = []() {
+                const char * e = std::getenv("GGML_EXFOLD_PP_HEAD");
+                return (e && e[0] != '\0') ? std::atoi(e) : 0;
+            }();
+            static const int pp_tail = []() {
+                const char * e = std::getenv("GGML_EXFOLD_PP_TAIL");
+                return (e && e[0] != '\0') ? std::atoi(e) : 0;
+            }();
+            static const int pp_ctrl = []() {
+                const char * e = std::getenv("GGML_EXFOLD_PP_CTRL");
+                return (e && e[0] != '\0') ? std::atoi(e) : 0;
+            }();
+            static const int pp_seam = []() {
+                const char * e = std::getenv("GGML_EXFOLD_PP_SEAM");
+                return (e && e[0] != '\0') ? std::atoi(e) : 0;
+            }();
+            if ((pp_head > 0 || pp_tail > 0 || pp_ctrl > 0) && u_batch.n_tokens > 16) {
+                const int32_t nt_u = u_batch.n_tokens;
+                std::vector<uint8_t> prot_mask((size_t)nt_u, 0);
+                if (pp_head > 0 && u_batch.pos) {
+                    for (int32_t t = 0; t < nt_u; ++t) {
+                        if (u_batch.pos[t] < pp_head) prot_mask[(size_t)t] = 1;
+                    }
+                }
+                if (pp_tail > 0 && lctx.n_outputs > 0) {
+                    if (u_batch.logits) {
+                        for (int32_t t = 0; t < nt_u; ++t) {
+                            if (u_batch.logits[t]) {
+                                const int32_t t0 = std::max<int32_t>(0, t - pp_tail + 1);
+                                for (int32_t j = t0; j <= t; ++j) prot_mask[(size_t)j] = 1;
+                            }
+                        }
+                    } else {
+                        const int32_t t0 = std::max<int32_t>(0, nt_u - pp_tail);
+                        for (int32_t j = t0; j < nt_u; ++j) prot_mask[(size_t)j] = 1;
+                    }
+                }
+                if (pp_ctrl > 0 && u_batch.token) {
+                    for (int32_t t = 0; t < nt_u; ++t) {
+                        if (llama_token_is_control(&lctx.model, u_batch.token[t])) {
+                            const int32_t t0 = std::max<int32_t>(0, t - 1);
+                            const int32_t t1 = std::min<int32_t>(nt_u - 1, t + 2);
+                            for (int32_t j = t0; j <= t1; ++j) prot_mask[(size_t)j] = 1;
+                        }
+                    }
+                }
+                if (pp_seam > 0) {
+                    const int32_t t0 = std::max<int32_t>(0, nt_u - pp_seam);
+                    for (int32_t j = t0; j < nt_u; ++j) prot_mask[(size_t)j] = 1;
+                }
+                ggml_exfold_set_pp_mask(prot_mask.data(), nt_u);
+            } else {
+                ggml_exfold_set_pp_mask(nullptr, 0);
             }
         }
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);

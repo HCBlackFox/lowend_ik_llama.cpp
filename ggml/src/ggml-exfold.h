@@ -17,6 +17,10 @@ int  ggml_base_cal_enabled(void);
 void ggml_exfold_capture_probs(const struct ggml_tensor * probs);
 void ggml_exfold_capture_logits(const struct ggml_tensor * logits);
 
+// Optional per-ubatch token protection mask for absolute Head+Tail+Control PP protection (arXiv:2610.22454).
+// prot_mask[t] != 0 marks token t as 100% exact (keeps all K experts). NULL/0 clears the mask.
+void ggml_exfold_set_pp_mask(const uint8_t * prot_mask, int nt);
+
 // Runtime ExFold / BASE: rewrites selected_experts (ids) and normalized weights in-place
 // before GGML_OP_MOE_FUSED_UP_GATE runs. Must be called by thread 0 only, followed by ggml_barrier().
 void ggml_exfold_apply(const struct ggml_tensor * up_exps,

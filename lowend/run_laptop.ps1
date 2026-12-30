@@ -34,8 +34,9 @@ Modes:
   (default)                Lossless local v3 + HC Package 1 + DIO v3 + 3-lever MTP + AVX2 SIMD argmax.
   -ExFold                  ExFold unified MoE expert folding (P_PP=4 with PP_PROTECT=16, P_TG=6, D_TG=18
                            via calibrated lowend\calibration\qwen4_exfold.bin).
-  -Base                    Adaptive Energy-Floor Full BASE (PCA-128 ridge, L4..35, E_TG=0.97, E_PP=0.85,
-                           PP_PROTECT=16 via lowend\calibration\qwen4_base_r128.bin).
+  -Base                    Adaptive Energy-Floor Full BASE + B1 Head/Tail/Control PP protection
+                           (PCA-128 ridge, TG L4..35 E_TG=0.97, PP L2..37 E_PP=0.72, Head32/Tail32/Ctrl).
+  -Base -Fast              Aggressive B1 BASE PP (E_PP=0.50, D_PP=80, L1..38, Q7=1) + lenient MTP.
   -Fast                    ExFold (P_PP=3) + lenient MTP accept (p=0.50).
   -Lossless                100% lossless: original GGUF, full 248k target vocab, FP32 DeltaNet ckpt.
   -FullVocab               Full 248k target vocab + 64k/12k-Cyrillic MTP vocab.
@@ -165,8 +166,11 @@ $UseExFold = (($ExFold -or $Fast) -and -not $UseBase -and -not $Lossless -and (T
 Remove-Item Env:GGML_EXFOLD_PATH, Env:GGML_EXFOLD_BASE, Env:GGML_EXFOLD_BASE_PATH, Env:GGML_EXFOLD_BASE_FILL,
     Env:GGML_EXFOLD_BASE_DECAY, Env:GGML_EXFOLD_BASE_FILL_THRESH, Env:GGML_EXFOLD_BASE_ENERGY_TG,
     Env:GGML_EXFOLD_BASE_MIN_M, Env:GGML_EXFOLD_BASE_ENERGY_PP, Env:GGML_EXFOLD_BASE_PP_MIN_K,
-    Env:GGML_EXFOLD_BASE_PP_MAX_K, Env:GGML_EXFOLD_P_PP, Env:GGML_EXFOLD_P_TG, Env:GGML_EXFOLD_D_PP,
-    Env:GGML_EXFOLD_D_TG, Env:GGML_EXFOLD_PP_PROTECT, Env:GGML_EXFOLD_MIN_LAYER, Env:GGML_EXFOLD_MAX_LAYER -ErrorAction SilentlyContinue
+    Env:GGML_EXFOLD_BASE_PP_MAX_K, Env:GGML_EXFOLD_BASE_PP_D, Env:GGML_EXFOLD_BASE_PP_FOLD,
+    Env:GGML_EXFOLD_P_PP, Env:GGML_EXFOLD_P_TG, Env:GGML_EXFOLD_D_PP, Env:GGML_EXFOLD_D_TG,
+    Env:GGML_EXFOLD_PP_PROTECT, Env:GGML_EXFOLD_PP_HEAD, Env:GGML_EXFOLD_PP_TAIL, Env:GGML_EXFOLD_PP_CTRL,
+    Env:GGML_EXFOLD_PP_SEAM, Env:GGML_EXFOLD_MIN_LAYER, Env:GGML_EXFOLD_MAX_LAYER,
+    Env:GGML_EXFOLD_PP_MIN_LAYER, Env:GGML_EXFOLD_PP_MAX_LAYER -ErrorAction SilentlyContinue
 
 if ($UseBase) {
     $env:GGML_EXFOLD_BASE_PATH      = $BaseTable
@@ -176,15 +180,25 @@ if ($UseBase) {
     $env:GGML_EXFOLD_BASE_ENERGY_TG = "0.97"
     $env:GGML_EXFOLD_BASE_MIN_M     = "8"
     $env:GGML_EXFOLD_D_TG           = "28"
-    $env:GGML_EXFOLD_BASE_ENERGY_PP = "0.85"
-    $env:GGML_EXFOLD_BASE_PP_MIN_K  = "2"
-    $env:GGML_EXFOLD_BASE_PP_MAX_K  = "8"
-    $env:GGML_EXFOLD_PP_PROTECT     = "16"
+    $env:GGML_EXFOLD_BASE_ENERGY_PP = if ($Fast) { "0.50" } else { "0.72" }
+    $env:GGML_EXFOLD_BASE_PP_MIN_K  = "1"
+    $env:GGML_EXFOLD_BASE_PP_MAX_K  = if ($Fast) { "6" } else { "8" }
+    $env:GGML_EXFOLD_BASE_PP_D      = if ($Fast) { "80" } else { "0" }
+    $env:GGML_EXFOLD_BASE_PP_FOLD   = "0"
+    $env:GGML_EXFOLD_PP_PROTECT     = "0"
+    $env:GGML_EXFOLD_PP_HEAD        = "32"
+    $env:GGML_EXFOLD_PP_TAIL        = "32"
+    $env:GGML_EXFOLD_PP_CTRL        = "1"
     $env:GGML_EXFOLD_EXACT_T0       = "1"
     $env:GGML_EXFOLD_MIN_LAYER      = "4"
     $env:GGML_EXFOLD_MAX_LAYER      = "35"
+    $env:GGML_EXFOLD_PP_MIN_LAYER   = if ($Fast) { "1" } else { "2" }
+    $env:GGML_EXFOLD_PP_MAX_LAYER   = if ($Fast) { "38" } else { "37" }
     $env:GGML_EXFOLD_STATS          = "0"
-    Write-Host ("Full BASE enabled (Adaptive E_TG=0.97, E_PP=0.85, L4..35, PP_PROTECT=16, table={0})" -f $BaseTable) -ForegroundColor Cyan
+    if ($Fast) { $env:GGML_PP_Q7_ACT = "1" }
+    Write-Host ("Full BASE+B1 enabled (TG E=0.97 L4..35, PP E={0} k=1..{1} D={2} L{3}..{4} Head32/Tail32/Ctrl Q7={5}, table={6})" -f `
+        $env:GGML_EXFOLD_BASE_ENERGY_PP, $env:GGML_EXFOLD_BASE_PP_MAX_K, $env:GGML_EXFOLD_BASE_PP_D,
+        $env:GGML_EXFOLD_PP_MIN_LAYER, $env:GGML_EXFOLD_PP_MAX_LAYER, $env:GGML_PP_Q7_ACT, $BaseTable) -ForegroundColor Cyan
 } elseif ($UseExFold) {
     $env:GGML_EXFOLD_PATH       = $ExFoldTable
     $env:GGML_EXFOLD_P_PP       = if ($Fast) { "3" } else { "4" }
@@ -264,7 +278,7 @@ if ($LockRAM -ne "" -and $LockRAM -ne "0") {
     Write-Host "Tiered Zipfian RAM lock enabled (GGML_WIN_MLOCK_MIB=$LockRAM)" -ForegroundColor Cyan
 } else { Remove-Item Env:GGML_WIN_MLOCK_MIB -ErrorAction SilentlyContinue }
 
-$UseLargeUb = (-not $Fast -and -not $UseExFold)
+$UseLargeUb = ($UseBase -or (-not $Fast -and -not $UseExFold))
 $BatchArg  = if ($UseLargeUb) { "512" } else { "256" }
 $UbatchArg = if ($UseLargeUb) { "512" } else { "128" }
 

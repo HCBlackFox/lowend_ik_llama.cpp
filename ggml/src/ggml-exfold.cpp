@@ -178,6 +178,8 @@ struct ExfoldRuntime {
     int      renorm_drop  = 0;    // 0 = exact ExFold paper (no renorm of orthogonal drops; 1 = L2 renorm)
     int      min_layer   = 0;
     int      max_layer   = 39;    // Default 0..39 (excludes MTP layer 40 on Qwen4-35B-A3B)
+    int      pp_min_layer = 0;    // Separate PP layer range (defaults to min_layer..max_layer)
+    int      pp_max_layer = 39;
     int      stats       = 0;
     int      drop_only   = 0;     // Ablation switch: 1 = drop without folding (for A/B vs ExFold)
     int      base_mode   = 0;     // 1 = BASE (arXiv:2609.36222v1): w^2 * e_hat_u(z) scoring + original-denom backfill
@@ -189,6 +191,8 @@ struct ExfoldRuntime {
     float    base_energy_pp   = 0.0f; // Adaptive PP per-token energy retention floor (e.g. 0.90..0.97; 0 = off)
     int      base_pp_min_k    = 2;    // Minimum kept experts per token in adaptive PP mode
     int      base_pp_max_k    = 8;    // Maximum kept experts per token in adaptive PP mode
+    int      base_pp_d        = 0;    // Optional batch-level unique expert pool cap for unprotected PP tokens (0 = off)
+    int      base_pp_fold     = 0;    // 1 = fold BASE-PP dropped slots via ExFold s* table (when GGML_EXFOLD_PATH loaded)
     bool     has_table   = false;
     bool     has_base_pred = false;
     int      base_n_layers = 0;
@@ -214,9 +218,13 @@ struct ExfoldRuntime {
     int64_t stat_folded     = 0;
     int64_t stat_remapped   = 0;
     int64_t stat_dropped    = 0;
-    int64_t stat_pp_calls   = 0;
-    int64_t stat_pp_toks    = 0;
-    int64_t stat_pp_kept_k  = 0;
+    int64_t stat_pp_calls     = 0;
+    int64_t stat_pp_toks      = 0;
+    int64_t stat_pp_prot_toks = 0;
+    int64_t stat_pp_kept_k    = 0;
+    int64_t stat_pp_orig_uniq = 0;
+    int64_t stat_pp_new_uniq  = 0;
+    int64_t stat_pp_folded    = 0;
     double  stat_sum_s      = 0.0;
     double  stat_sum_loss   = 0.0;
 
@@ -243,6 +251,8 @@ struct ExfoldRuntime {
         renorm_drop  = get_env_i("GGML_EXFOLD_RENORM", 0);
         min_layer    = get_env_i("GGML_EXFOLD_MIN_LAYER", 0);
         max_layer    = get_env_i("GGML_EXFOLD_MAX_LAYER", 39);
+        pp_min_layer = get_env_i("GGML_EXFOLD_PP_MIN_LAYER", min_layer);
+        pp_max_layer = get_env_i("GGML_EXFOLD_PP_MAX_LAYER", max_layer);
         stats        = get_env_i("GGML_EXFOLD_STATS", 0);
         drop_only    = get_env_i("GGML_EXFOLD_DROP_ONLY", 0);
         base_mode    = get_env_i("GGML_EXFOLD_BASE", 0);
@@ -254,6 +264,8 @@ struct ExfoldRuntime {
         base_energy_pp   = get_env_f("GGML_EXFOLD_BASE_ENERGY_PP", 0.0f);
         base_pp_min_k    = get_env_i("GGML_EXFOLD_BASE_PP_MIN_K", 2);
         base_pp_max_k    = get_env_i("GGML_EXFOLD_BASE_PP_MAX_K", 8);
+        base_pp_d        = get_env_i("GGML_EXFOLD_BASE_PP_D", 0);
+        base_pp_fold     = get_env_i("GGML_EXFOLD_BASE_PP_FOLD", 0);
         max_loss_f   = get_env_f("GGML_EXFOLD_MAX_LOSS", 0.99f);
         if (max_loss_f < 0.0f) max_loss_f = 0.0f;
         if (max_loss_f > 1.0f) max_loss_f = 1.0f;
@@ -296,12 +308,13 @@ struct ExfoldRuntime {
                         active = true;
                         fprintf(stderr,
                                 "exfold[BASE-Full]: loaded '%s' v%u (%d layers x %d experts x %d embd, rank=%d, cal_tokens=%llu, %.2f MiB) | "
-                                "D_TG=%d E_TG=%.3f(minM=%d) E_PP=%.3f(k=%d..%d,prot=%d) fill=%d thresh=%.2f exact_t0=%d layers=[%d..%d]\n",
+                                "D_TG=%d E_TG=%.3f(minM=%d) E_PP=%.3f(k=%d..%d,D_PP=%d,fold=%d,prot=%d) fill=%d thresh=%.2f exact_t0=%d tgL=[%d..%d] ppL=[%d..%d]\n",
                                 base_path, bh.version, base_n_layers, base_n_expert, base_n_embd, base_rank,
                                 (unsigned long long)bh.n_tokens,
                                 (double)(n_a * sizeof(ggml_fp16_t) + n_b * sizeof(float)) / (1024.0 * 1024.0),
-                                d_tg, base_energy_tg, base_min_m_tg, base_energy_pp, base_pp_min_k, base_pp_max_k, pp_protect,
-                                base_fill, base_fill_thresh, exact_t0, min_layer, max_layer);
+                                d_tg, base_energy_tg, base_min_m_tg, base_energy_pp, base_pp_min_k, base_pp_max_k,
+                                base_pp_d, base_pp_fold, pp_protect,
+                                base_fill, base_fill_thresh, exact_t0, min_layer, max_layer, pp_min_layer, pp_max_layer);
                     } else {
                         base_a_f16.clear();
                         base_b_f32.clear();
@@ -611,6 +624,22 @@ static int   g_base_probs_E  = 0;
 static int   g_base_probs_nt = 0;
 static float g_base_probs[kBaseMaxNt * kMaxExperts];
 
+static constexpr int kPpMaskMaxNt = 4096;
+static bool    g_pp_mask_active = false;
+static int     g_pp_mask_nt     = 0;
+static uint8_t g_pp_mask[kPpMaskMaxNt];
+
+void ggml_exfold_set_pp_mask(const uint8_t * prot_mask, int nt) {
+    if (!prot_mask || nt <= 0 || nt > kPpMaskMaxNt) {
+        g_pp_mask_active = false;
+        g_pp_mask_nt     = 0;
+        return;
+    }
+    std::memcpy(g_pp_mask, prot_mask, (size_t)nt);
+    g_pp_mask_nt     = nt;
+    g_pp_mask_active = true;
+}
+
 int ggml_exfold_is_enabled(void) {
     int v = g_ggml_exfold_active;
     if (v < 0) {
@@ -687,9 +716,6 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
     ExfoldRuntime & rt = get_rt();
     if (!rt.active || !up_exps || !ids || !weights) return;
 
-    const int layer_id = parse_blk_layer_id(up_exps->name);
-    if (layer_id < rt.min_layer || layer_id > rt.max_layer || layer_id >= rt.n_layers) return;
-
     const int E = (int)up_exps->ne[2];
     if (E <= 1 || E > kMaxExperts) return;
     if (rt.has_table && E != rt.n_expert) return;
@@ -701,12 +727,18 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
     if (weights->ne[0] != 1 || weights->ne[1] != K || weights->ne[2] != nt) return;
 
     const bool is_pp = (nt > 16);
+    const int layer_id = parse_blk_layer_id(up_exps->name);
+    const int lmin = is_pp ? rt.pp_min_layer : rt.min_layer;
+    const int lmax = is_pp ? rt.pp_max_layer : rt.max_layer;
+    if (layer_id < lmin || layer_id > lmax || layer_id >= rt.n_layers) return;
+
+    const bool use_pp_mask = (is_pp && g_pp_mask_active && g_pp_mask_nt == nt);
 
     // ========================================================================
     // Adaptive Energy-Floor BASE-PP path: per-token predicted removal energy
-    //   For each prompt token t (outside pp_protect ends), rank its K routed experts
-    //   by E_{t,j} = w_{t,j}^2 * exp(a_e^T z_bar_t + b_e) and keep minimum prefix
-    //   k in [base_pp_min_k .. base_pp_max_k] capturing >= base_energy_pp * sum(E).
+    //   + Absolute Head/Tail/Control protection (arXiv:2610.22454)
+    //   + Optional batch expert pool cap D_PP (protects RAM/NVMe on 16 GB)
+    //   + Optional ExFold directed scalar folding on dropped slots
     // ========================================================================
     if (is_pp && rt.has_base_pred && rt.base_energy_pp > 0.0f &&
         cur_z && cur_z->type == GGML_TYPE_F32 && (int)cur_z->ne[0] == rt.base_n_embd &&
@@ -718,59 +750,123 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
         const int min_k = std::max(1, std::min(K, rt.base_pp_min_k));
         const int max_k = std::max(min_k, std::min(K, rt.base_pp_max_k));
         const float e_thresh = rt.base_energy_pp;
+        const int d_cap = (rt.base_pp_d > 0 && rt.base_pp_d < E) ? rt.base_pp_d : 0;
+        const bool do_fold = (rt.base_pp_fold > 0 && rt.has_table && layer_id < rt.n_layers && E == rt.n_expert);
+        const ggml_fp16_t * s_mat = do_fold ? (rt.s_f16.data()    + (size_t)layer_id * (size_t)E * (size_t)E) : nullptr;
+        const uint16_t    * l_mat = do_fold ? (rt.loss_u16.data() + (size_t)layer_id * (size_t)E * (size_t)E) : nullptr;
+
+        static thread_local std::vector<int32_t> tl_ids;
+        static thread_local std::vector<float>   tl_w;
+        static thread_local std::vector<float>   tl_en;
+        static thread_local std::vector<uint8_t> tl_kept;
+        static thread_local std::vector<uint8_t> tl_prot;
+        const size_t n_slots = (size_t)nt * (size_t)K;
+        if (tl_ids.size() < n_slots) {
+            tl_ids.resize(n_slots);
+            tl_w.resize(n_slots);
+            tl_en.resize(n_slots);
+            tl_kept.resize(n_slots);
+        }
+        if (tl_prot.size() < (size_t)nt) tl_prot.resize((size_t)nt);
+
+        uint8_t orig_uniq[kMaxExperts];
+        uint8_t kept_uniq[kMaxExperts];
+        uint8_t locked_exp[kMaxExperts];
+        float   pool_en[kMaxExperts];
+        std::memset(orig_uniq,  0, (size_t)E);
+        std::memset(kept_uniq,  0, (size_t)E);
+        std::memset(locked_exp, 0, (size_t)E);
+        std::memset(pool_en,    0, (size_t)E * sizeof(float));
 
         float z_bar[kMaxEmbd];
-        int64_t kept_sum = 0;
+        int n_orig_uniq = 0;
+        int n_kept_uniq = 0;
+        int64_t prot_toks = 0;
 
+        // Step 1: Per-token protection + PCA-128 adaptive energy selection
         for (int t = 0; t < nt; ++t) {
-            if (prot > 0 && (nt <= 2 * prot || t < prot || t >= nt - prot)) {
-                kept_sum += K;
+            const char * id_row = (const char *)ids->data + (size_t)t * ids->nb[1];
+            const char * w_row  = (const char *)weights->data + (size_t)t * weights->nb[2];
+            const bool is_prot = use_pp_mask
+                ? (g_pp_mask[t] != 0)
+                : (prot > 0 && (nt <= 2 * prot || t < prot || t >= nt - prot));
+            tl_prot[t] = is_prot ? 1 : 0;
+
+            int n_val = 0;
+            for (int j = 0; j < K; ++j) {
+                const int32_t e = *(const int32_t *)(id_row + (size_t)j * ids->nb[0]);
+                const float   w = *(const float   *)(w_row  + (size_t)j * weights->nb[1]);
+                tl_ids[t * K + j]  = e;
+                tl_w[t * K + j]    = w;
+                tl_en[t * K + j]   = -1.0f;
+                tl_kept[t * K + j] = 0;
+                if (e >= 0 && e < E && w > 0.0f) {
+                    ++n_val;
+                    if (!orig_uniq[e]) { orig_uniq[e] = 1; ++n_orig_uniq; }
+                }
+            }
+
+            if (is_prot) {
+                ++prot_toks;
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = tl_ids[t * K + j];
+                    if (e >= 0 && e < E && tl_w[t * K + j] > 0.0f) {
+                        tl_kept[t * K + j] = 1;
+                        locked_exp[e] = 1;
+                        if (!kept_uniq[e]) { kept_uniq[e] = 1; ++n_kept_uniq; }
+                    }
+                }
                 continue;
             }
+
             const float * z_row = get_z_row(cur_z, t, nt);
-            if (!z_row) {
-                kept_sum += K;
+            if (!z_row || n_val <= min_k) {
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = tl_ids[t * K + j];
+                    if (e >= 0 && e < E && tl_w[t * K + j] > 0.0f) {
+                        tl_kept[t * K + j] = 1;
+                        if (!kept_uniq[e]) { kept_uniq[e] = 1; ++n_kept_uniq; }
+                    }
+                }
                 continue;
             }
+
             const float nrm2 = dot_f32_avx2(z_row, z_row, d);
             const float inv  = 1.0f / std::sqrt(nrm2 + 1e-12f);
             for (int k = 0; k < d; ++k) z_bar[k] = z_row[k] * inv;
 
-            char * id_row = (char *)ids->data + (size_t)t * ids->nb[1];
-            char * w_row  = (char *)weights->data + (size_t)t * weights->nb[2];
-
             int   order[kMaxK];
-            float en[kMaxK];
-            int   n_val = 0;
+            int   n_ord = 0;
             float tot_e = 0.0f;
-
             for (int j = 0; j < K; ++j) {
-                const int32_t e = *(const int32_t *)(id_row + (size_t)j * ids->nb[0]);
-                const float   w = *(const float   *)(w_row  + (size_t)j * weights->nb[1]);
+                const int32_t e = tl_ids[t * K + j];
+                const float   w = tl_w[t * K + j];
                 if (e >= 0 && e < E && w > 0.0f) {
                     float s_hat = b_layer[e] + dot_f16_f32_avx2(a_layer + (size_t)e * (size_t)d, z_bar, d);
                     if (s_hat >  20.0f) s_hat =  20.0f;
                     if (s_hat < -20.0f) s_hat = -20.0f;
                     const float ej = (w * w) * std::exp(s_hat);
-                    en[j] = ej;
+                    tl_en[t * K + j] = ej;
                     tot_e += ej;
-                    order[n_val++] = j;
-                } else {
-                    en[j] = -1.0f;
+                    order[n_ord++] = j;
                 }
             }
 
-            if (n_val <= min_k || tot_e <= 1e-20f) {
-                kept_sum += n_val;
+            if (n_ord <= min_k || tot_e <= 1e-20f) {
+                for (int a = 0; a < n_ord; ++a) {
+                    const int slot = order[a];
+                    const int32_t e = tl_ids[t * K + slot];
+                    tl_kept[t * K + slot] = 1;
+                    if (!kept_uniq[e]) { kept_uniq[e] = 1; ++n_kept_uniq; }
+                }
                 continue;
             }
 
-            // Insertion sort descending by predicted individual removal energy en[j]
-            for (int a = 1; a < n_val; ++a) {
-                int key = order[a];
-                float kv = en[key];
+            for (int a = 1; a < n_ord; ++a) {
+                const int key = order[a];
+                const float kv = tl_en[t * K + key];
                 int b = a - 1;
-                while (b >= 0 && en[order[b]] < kv) {
+                while (b >= 0 && tl_en[t * K + order[b]] < kv) {
                     order[b + 1] = order[b];
                     --b;
                 }
@@ -780,29 +876,160 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
             const float target_e = e_thresh * tot_e;
             float acc_e = 0.0f;
             int k_keep = 0;
-            while (k_keep < n_val && k_keep < max_k) {
-                acc_e += en[order[k_keep]];
+            while (k_keep < n_ord && k_keep < max_k) {
+                const int slot = order[k_keep];
+                const int32_t e = tl_ids[t * K + slot];
+                tl_kept[t * K + slot] = 1;
+                acc_e += tl_en[t * K + slot];
+                pool_en[e] += tl_en[t * K + slot];
+                if (!kept_uniq[e]) { kept_uniq[e] = 1; ++n_kept_uniq; }
                 ++k_keep;
                 if (k_keep >= min_k && acc_e >= target_e) break;
             }
-            kept_sum += k_keep;
+        }
 
-            for (int a = k_keep; a < n_val; ++a) {
-                const int slot = order[a];
-                *(int32_t *)(id_row + (size_t)slot * ids->nb[0])    = -1;
-                *(float   *)(w_row  + (size_t)slot * weights->nb[1]) = 0.0f;
+        // Step 2: Optional batch expert pool cap D_PP for unprotected middle-document tokens
+        if (d_cap > 0 && n_kept_uniq > d_cap) {
+            uint8_t in_pool[kMaxExperts];
+            std::memset(in_pool, 0, (size_t)E);
+            int n_pool = 0;
+            for (int e = 0; e < E; ++e) {
+                if (locked_exp[e]) {
+                    in_pool[e] = 1;
+                    ++n_pool;
+                }
+            }
+            if (n_pool < d_cap) {
+                int cand[kMaxExperts];
+                int n_cand = 0;
+                for (int e = 0; e < E; ++e) {
+                    if (kept_uniq[e] && !in_pool[e]) cand[n_cand++] = e;
+                }
+                const int need = std::min(d_cap - n_pool, n_cand);
+                if (need > 0) {
+                    std::partial_sort(cand, cand + need, cand + n_cand,
+                        [&](int a, int b) { return pool_en[a] > pool_en[b]; });
+                    for (int i = 0; i < need; ++i) {
+                        in_pool[cand[i]] = 1;
+                        ++n_pool;
+                    }
+                }
+            }
+            // Drop unprotected slots outside in_pool (always retain >= 1 expert per token)
+            for (int t = 0; t < nt; ++t) {
+                if (tl_prot[t]) continue;
+                int kept_cnt = 0;
+                int best_in_pool_j = -1;
+                float best_in_pool_en = -1.0f;
+                int best_any_j = -1;
+                float best_any_en = -1.0f;
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = tl_ids[t * K + j];
+                    if (e < 0 || e >= E || tl_w[t * K + j] <= 0.0f) continue;
+                    const float ej = tl_en[t * K + j];
+                    if (ej > best_any_en) { best_any_en = ej; best_any_j = j; }
+                    if (in_pool[e] && ej > best_in_pool_en) { best_in_pool_en = ej; best_in_pool_j = j; }
+                    if (tl_kept[t * K + j] && !in_pool[e]) {
+                        tl_kept[t * K + j] = 0;
+                    }
+                    if (tl_kept[t * K + j]) ++kept_cnt;
+                }
+                if (kept_cnt == 0) {
+                    const int pick = (best_in_pool_j >= 0) ? best_in_pool_j : best_any_j;
+                    if (pick >= 0) {
+                        tl_kept[t * K + pick] = 1;
+                        in_pool[tl_ids[t * K + pick]] = 1;
+                    }
+                }
+            }
+        }
+
+        // Step 3: Commit ids/weights + optional ExFold directed scalar folding onto token's kept set
+        uint8_t final_uniq[kMaxExperts];
+        if (rt.stats) std::memset(final_uniq, 0, (size_t)E);
+        int n_final_uniq = 0;
+        int64_t kept_sum = 0;
+        int64_t n_folded = 0;
+
+        for (int t = 0; t < nt; ++t) {
+            char * id_row = (char *)ids->data + (size_t)t * ids->nb[1];
+            char * w_row  = (char *)weights->data + (size_t)t * weights->nb[2];
+
+            if (tl_prot[t]) {
+                for (int j = 0; j < K; ++j) {
+                    const int32_t e = tl_ids[t * K + j];
+                    if (e >= 0 && e < E && tl_w[t * K + j] > 0.0f) {
+                        ++kept_sum;
+                        if (rt.stats && !final_uniq[e]) { final_uniq[e] = 1; ++n_final_uniq; }
+                    }
+                }
+                continue;
+            }
+
+            float out_w[kMaxK];
+            for (int j = 0; j < K; ++j) {
+                out_w[j] = tl_kept[t * K + j] ? tl_w[t * K + j] : 0.0f;
+            }
+
+            if (do_fold) {
+                for (int j = 0; j < K; ++j) {
+                    if (tl_kept[t * K + j]) continue;
+                    const int32_t s = tl_ids[t * K + j];
+                    const float ws = tl_w[t * K + j];
+                    if (s < 0 || s >= E || ws <= 0.0f) continue;
+                    const uint16_t * l_row = l_mat + (size_t)s * (size_t)E;
+                    int best_m = -1;
+                    uint16_t best_loss = 65535;
+                    for (int m = 0; m < K; ++m) {
+                        if (!tl_kept[t * K + m]) continue;
+                        const int32_t te = tl_ids[t * K + m];
+                        if (te >= 0 && te < E && l_row[te] < best_loss) {
+                            best_loss = l_row[te];
+                            best_m = m;
+                        }
+                    }
+                    if (best_m >= 0 && best_loss <= rt.max_loss_u16) {
+                        const int32_t te = tl_ids[t * K + best_m];
+                        const float s_proj = ggml_fp16_to_fp32(s_mat[(size_t)s * (size_t)E + (size_t)te]);
+                        out_w[best_m] += ws * s_proj;
+                        ++n_folded;
+                    }
+                }
+            }
+
+            for (int j = 0; j < K; ++j) {
+                if (tl_kept[t * K + j]) {
+                    const int32_t e = tl_ids[t * K + j];
+                    *(int32_t *)(id_row + (size_t)j * ids->nb[0])    = e;
+                    *(float   *)(w_row  + (size_t)j * weights->nb[1]) = out_w[j];
+                    ++kept_sum;
+                    if (rt.stats && e >= 0 && e < E && !final_uniq[e]) { final_uniq[e] = 1; ++n_final_uniq; }
+                } else {
+                    *(int32_t *)(id_row + (size_t)j * ids->nb[0])    = -1;
+                    *(float   *)(w_row  + (size_t)j * weights->nb[1]) = 0.0f;
+                }
             }
         }
 
         if (rt.stats) {
             ++rt.stat_pp_calls;
-            rt.stat_pp_toks   += nt;
-            rt.stat_pp_kept_k += kept_sum;
-            if ((rt.stat_pp_calls % 400) == 0) {
-                fprintf(stderr, "exfold[BASE-PP]: calls=%lld toks=%lld avg_k=%.2f / %d (%.1f%% slots kept)\n",
+            rt.stat_pp_toks      += nt;
+            rt.stat_pp_prot_toks += prot_toks;
+            rt.stat_pp_kept_k    += kept_sum;
+            rt.stat_pp_orig_uniq += n_orig_uniq;
+            rt.stat_pp_new_uniq  += n_final_uniq;
+            rt.stat_pp_folded    += n_folded;
+            if ((rt.stat_pp_calls % 200) == 0) {
+                fprintf(stderr,
+                        "exfold[BASE-PP]: calls=%lld toks=%lld(prot=%.1f%%) avg_k=%.2f/%d (%.1f%%) uniq=%.1f->%.1f (-%.1f%%) folded=%lld\n",
                         (long long)rt.stat_pp_calls, (long long)rt.stat_pp_toks,
+                        100.0 * (double)rt.stat_pp_prot_toks / (double)rt.stat_pp_toks,
                         (double)rt.stat_pp_kept_k / (double)rt.stat_pp_toks, K,
-                        100.0 * (double)rt.stat_pp_kept_k / ((double)rt.stat_pp_toks * K));
+                        100.0 * (double)rt.stat_pp_kept_k / ((double)rt.stat_pp_toks * K),
+                        (double)rt.stat_pp_orig_uniq / rt.stat_pp_calls,
+                        (double)rt.stat_pp_new_uniq  / rt.stat_pp_calls,
+                        100.0 * (1.0 - (double)rt.stat_pp_new_uniq / (rt.stat_pp_orig_uniq > 0 ? (double)rt.stat_pp_orig_uniq : 1.0)),
+                        (long long)rt.stat_pp_folded);
             }
         }
         return;
@@ -1124,8 +1351,10 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
                 imp[j] = -1e30f;
             }
         }
-        // Protect short PP prompts (nt <= 2*prot) and first/last prot tokens of long PP microbatches
-        const bool token_protected = (prot > 0 && (nt <= 2 * prot || t < prot || t >= nt - prot));
+        // Protect exact Head+Tail+Control tokens (when mask active) or legacy per-ubatch ends
+        const bool token_protected = use_pp_mask
+            ? (g_pp_mask[t] != 0)
+            : (prot > 0 && (nt <= 2 * prot || t < prot || t >= nt - prot));
         if (token_protected || p_eff >= n_valid) {
             for (int a = 0; a < n_valid; ++a) tl_kept[t * K + order[a]] = 1;
         } else {
