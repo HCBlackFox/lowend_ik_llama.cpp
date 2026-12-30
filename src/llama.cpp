@@ -2744,18 +2744,22 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
                             const char * e = std::getenv("GGML_DN_DELTALOG");
                             int v = (e != nullptr) ? std::atoi(e) : 0;
                             if (v == 1) v = 24;
-                            if (v > 64) v = 64;
+                            if (v > 256) v = 256;
                             g_dn_deltalog = (v >= 8) ? v : 0;
                         }
+                        const int dlog_cap_eff = (g_dn_deltalog > 0)
+                            ? std::min(256, std::max(g_dn_deltalog, max_tokens + 16))
+                            : 0;
                         const int64_t dn_head_dim = model.hparams.ssm_d_state;
                         const int64_t dn_n_heads  = (dn_head_dim > 0) ? (ssm_state_dim / (dn_head_dim * dn_head_dim)) : 0;
-                        const bool use_deltalog = (g_dn_deltalog > 0 && model.arch == LLM_ARCH_QWEN4EXP &&
+                        const bool use_deltalog = (dlog_cap_eff > 0 && max_tokens <= 128 &&
+                                model.arch == LLM_ARCH_QWEN4EXP &&
                                 ggml_backend_buft_is_host(buft) &&
                                 (dn_head_dim == 64 || dn_head_dim == 128) &&
                                 dn_n_heads > 0 && dn_n_heads * dn_head_dim * dn_head_dim == ssm_state_dim);
                         ggml_tensor * t_ssm = nullptr;
                         if (use_deltalog) {
-                            const size_t dlog_bytes = iqk_deltalog_bytes((int) dn_n_heads, (int) dn_head_dim, g_dn_deltalog);
+                            const size_t dlog_bytes = iqk_deltalog_bytes((int) dn_n_heads, (int) dn_head_dim, dlog_cap_eff);
                             t_ssm = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) dlog_bytes);
                         } else {
                             static int g_dn_saved_bf16 = -1;
@@ -2846,7 +2850,10 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
         const char * e = std::getenv("GGML_DN_DELTALOG");
         int dlog_cap = (e != nullptr) ? std::atoi(e) : 0;
         if (dlog_cap == 1) dlog_cap = 24;
-        if (dlog_cap > 64) dlog_cap = 64;
+        if (dlog_cap > 256) dlog_cap = 256;
+        if (dlog_cap >= 8) {
+            dlog_cap = std::min(256, std::max(dlog_cap, max_tokens + 16));
+        }
         int n_dlog = 0;
         if (dlog_cap >= 8 && dn_head_dim > 0 && dn_n_heads > 0) {
             for (uint32_t il = 0; il < n_layer; ++il) {
@@ -9748,7 +9755,12 @@ static int llama_decode_internal(
                 const char * e = std::getenv("GGML_EXFOLD_PP_SEAM");
                 return (e && e[0] != '\0') ? std::atoi(e) : 0;
             }();
-            if ((pp_head > 0 || pp_tail > 0 || pp_ctrl > 0) && u_batch.n_tokens > 16) {
+            if (u_batch.n_tokens > 16 && lctx.n_outputs > 1) {
+                // Wide-K speculative verification requests logits for multiple tokens (> 1).
+                // Keep every token 100% exact so PP approximations never touch TG verify batches!
+                std::vector<uint8_t> exact_mask((size_t)u_batch.n_tokens, 1);
+                ggml_exfold_set_pp_mask(exact_mask.data(), u_batch.n_tokens);
+            } else if ((pp_head > 0 || pp_tail > 0 || pp_ctrl > 0) && u_batch.n_tokens > 16) {
                 const int32_t nt_u = u_batch.n_tokens;
                 std::vector<uint8_t> prot_mask((size_t)nt_u, 0);
                 if (pp_head > 0 && u_batch.pos) {

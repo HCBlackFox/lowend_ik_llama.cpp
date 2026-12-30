@@ -2715,10 +2715,13 @@ static inline void iqk_deltalog_head_ptrs(void * buf, int h, int head_dim, int c
     *vn_out    = base + cp + (size_t)cap * head_dim;
 }
 
+static constexpr int kDeltaLogMaxTokens = 128;
+static constexpr int kDeltaLogMaxCap    = 256;
+
 static inline void iqk_deltalog_flush_head_avx2(float * st_head, int head_dim, int L,
         const float * decay_log, const float * k_log, const float * vn_log) {
     if (L <= 0) return;
-    float w[64];
+    float w[kDeltaLogMaxCap];
     float acc = 1.0f;
     for (int j = L - 1; j >= 0; --j) {
         w[j] = acc;
@@ -2727,7 +2730,7 @@ static inline void iqk_deltalog_flush_head_avx2(float * st_head, int head_dim, i
     const __m256 vA_L = _mm256_set1_ps(acc);
     const __m256 vmin = _mm256_set1_ps(-1e6f);
     const __m256 vmax = _mm256_set1_ps( 1e6f);
-    __m256 vn_w[64];
+    __m256 vn_w[kDeltaLogMaxCap];
     for (int r0 = 0; r0 < head_dim; r0 += 8) {
         for (int j = 0; j < L; ++j) {
             vn_w[j] = _mm256_mul_ps(_mm256_set1_ps(w[j]), _mm256_loadu_ps(vn_log + (size_t)j * head_dim + r0));
@@ -2762,14 +2765,14 @@ IQK_NOINLINE void iqk_fused_delta_net_deltalog_avx2(int n_heads, int gqa_ratio, 
     const int h_start = ith * heads_per_thread;
     const int h_end = std::min(total_heads, h_start + heads_per_thread);
 
-    alignas(32) float base_sk[8][head_dim];
-    alignas(32) float base_sq[8][head_dim];
+    alignas(32) static thread_local float base_sk[kDeltaLogMaxTokens][128];
+    alignas(32) static thread_local float base_sq[kDeltaLogMaxTokens][128];
     alignas(32) float vp_buf[head_dim];
     alignas(32) float ov_buf[head_dim];
-    float beta_p[8], decay_p[8], attn_p[8];
-    const float * q_ptrs[8];
-    const float * k_ptrs[8];
-    float w[64];
+    float beta_p[kDeltaLogMaxTokens], decay_p[kDeltaLogMaxTokens], attn_p[kDeltaLogMaxTokens];
+    const float * q_ptrs[kDeltaLogMaxTokens];
+    const float * k_ptrs[kDeltaLogMaxTokens];
+    float w[kDeltaLogMaxCap];
 
     const __m256 vmin = _mm256_set1_ps(-1e6f);
     const __m256 vmax = _mm256_set1_ps( 1e6f);
@@ -2831,7 +2834,7 @@ IQK_NOINLINE void iqk_fused_delta_net_deltalog_avx2(int n_heads, int gqa_ratio, 
         // Single pass over S_base (read-only on fast path; fused fold+read on flush path!)
         if (do_flush) {
             const __m256 vA_L = _mm256_set1_ps(A_cur);
-            __m256 vn_w[64];
+            __m256 vn_w[kDeltaLogMaxCap];
             float * st_flush = (hdr->base_ptr != nullptr) ? (hdr->base_ptr + state_head_offset) : (state_out + state_head_offset);
             if (hdr->base_ptr == state_in && n_tokens <= 6) {
                 // Fused single-pass flush + base_sk/base_sq computation!
@@ -3038,7 +3041,7 @@ extern "C" IQK_API void iqk_deltalog_flush_layer(void * buf) {
 #if defined __AVX2__ && !defined __AVX512F__
         iqk_deltalog_flush_head_avx2(st_head, head_dim, L, decay_log, k_log, vn_log);
 #else
-        float w[64];
+        float w[256];
         float acc = 1.0f;
         for (int j = L - 1; j >= 0; --j) { w[j] = acc; acc *= decay_log[j]; }
         for (int col = 0; col < head_dim; ++col) {
@@ -3703,9 +3706,10 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
     return;
 #endif
 #if defined __AVX2__ && !defined __AVX512F__
-    if (saved_steps != nullptr && state_step_stride == 0 && n_seqs == 1 && n_tokens >= 1 && n_tokens <= 8 && state_out == state_in) {
+    if (saved_steps != nullptr && state_step_stride == 0 && n_seqs == 1 && n_tokens >= 1 && n_tokens <= kDeltaLogMaxTokens && state_out == state_in) {
         const auto * hdr = (const iqk_deltalog_hdr *) saved_steps;
-        if (hdr->magic == IQK_DELTALOG_MAGIC && hdr->head_dim == head_dim && hdr->n_heads == n_heads && hdr->cap <= 64) {
+        if (hdr->magic == IQK_DELTALOG_MAGIC && hdr->head_dim == head_dim && hdr->n_heads == n_heads &&
+            hdr->cap <= kDeltaLogMaxCap && n_tokens <= hdr->cap) {
             iqk_fused_delta_net_deltalog_avx2<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
                     q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, (void *) saved_steps, ith, nth);
             return;
