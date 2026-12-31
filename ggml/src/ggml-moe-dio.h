@@ -44,7 +44,7 @@ struct ggml_moe_dio_session;
 // 1 = the compute threads ask the OS to read them, right before they start on the layer
 // 2 = 4 background threads ask for them per expert and touch pages into this process
 // 3 = 2 BELOW_NORMAL background threads, stale-queue drop, single batched PrefetchVirtualMemory per layer
-//     (no touch loop), and early fire right after router topk before ffn_shexp (opt-in)
+//     (no touch loop), and early fire right after router topk before ffn_shexp (default in run_laptop.ps1)
 // 4 = same as 3, with 4-thread per-expert page-touch loop (ablation)
 int  ggml_moe_early_load_mode(void);
 // Called by one thread. late[e] is set to 1 for each chosen expert that is not in RAM.
