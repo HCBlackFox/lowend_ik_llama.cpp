@@ -38,6 +38,28 @@ struct ggml_moe_dio_task {
 
 struct ggml_moe_dio_session;
 
+// Early load (GGML_MOE_EARLY_LOAD): start reading the chosen experts that are not in RAM before the
+// layer's matrix work begins. Never changes which experts run, so output is unaffected (0-ULP).
+// 0 = off (default)
+// 1 = the compute threads ask the OS to read them, right before they start on the layer
+// 2 = 4 background threads ask for them per expert and touch pages into this process
+// 3 = 2 BELOW_NORMAL background threads, stale-queue drop, single batched PrefetchVirtualMemory per layer
+//     (no touch loop), and early fire right after router topk before ffn_shexp (default in run_laptop.ps1)
+// 4 = same as 3, with 4-thread per-expert page-touch loop (ablation)
+int  ggml_moe_early_load_mode(void);
+// Called by one thread. late[e] is set to 1 for each chosen expert that is not in RAM.
+// Mode 2 also hands those experts to the background threads.
+void ggml_moe_early_load(
+        const void * up_data,   size_t up_bytes,   size_t up_stride,
+        const void * gate_data, size_t gate_bytes, size_t gate_stride,
+        const void * down_data, size_t down_bytes, size_t down_stride,
+        const int  * exps, int n, uint8_t * late);
+// Mode 1: ask the OS to start reading one expert. Can be called from several threads.
+void ggml_moe_early_read(
+        const void * up_data,   size_t up_bytes,   size_t up_stride,
+        const void * gate_data, size_t gate_bytes, size_t gate_stride,
+        const void * down_data, size_t down_bytes, size_t down_stride, int e);
+
 // Called ONCE per layer on ith == 0 BEFORE ggml_barrier inside ggml_compute_forward_moe_single_pass.
 // Publishes the session & ordered task list keyed by sync_key (params->shared) so all threads can read
 // them after ggml_barrier via ggml_moe_dio_get_layer().

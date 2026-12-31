@@ -3299,6 +3299,15 @@ struct ggml_compute_state_shared {
     // Shared single-pass MoE LPT task schedule built once on ith == 0 when DIO is inactive
     int moe_sp_n_tasks;
     struct ggml_moe_sp_task moe_sp_tasks[2048];
+
+    // Early load: chosen experts of the current MoE layer that were not in RAM (see ggml_moe_early_load_layer)
+    const void * moe_late_up;
+    const void * moe_late_down;
+    int          moe_late_n;
+    int          moe_late_prepared_node;
+    uint8_t      moe_late[512];
+    int16_t      moe_late_exps[512];
+    atomic_int   moe_late_next;
 };
 
 static inline atomic_int * ggml_numa_chunk_counter(struct ggml_compute_state_shared * shared, int node) {
@@ -20100,6 +20109,94 @@ static inline int ggml_moe_choose_cpe(int n_active, int own_nth, int64_t nr) {
     return MAX(1, MIN(g_moe_cpe, orig));
 }
 
+// Early load: experts that were not in RAM when the layer was routed are computed last, so their reads
+// have time to finish. Every thread sees the same list (written before the last barrier).
+static void ggml_moe_late_last(const struct ggml_compute_params * params, const void * key,
+                               const int32_t * act_exp, int32_t * order, int n) {
+    const struct ggml_compute_state_shared * sh = params->shared;
+    if (!sh || sh->moe_late_n <= 0 || !(sh->moe_late_up == key || sh->moe_late_down == key)) return;
+    int32_t late[64];
+    int n_late = 0, k = 0;
+    for (int i = 0; i < n; ++i) {
+        if (sh->moe_late[act_exp[order[i]]]) late[n_late++] = order[i];
+        else order[k++] = order[i];
+    }
+    for (int i = 0; i < n_late; ++i) order[k++] = late[i];
+}
+
+// Early load for the MoE layer at node i (GGML_OP_MOE_FUSED_UP_GATE), called by every thread once the ids
+// are final. Thread 0 finds the chosen experts that are not in RAM, then the threads share out the read requests.
+static void ggml_moe_early_load_prepare_t0(struct ggml_compute_state_shared * sh,
+                                           const struct ggml_tensor * up,
+                                           const struct ggml_tensor * gate,
+                                           const struct ggml_tensor * down,
+                                           const struct ggml_tensor * ids,
+                                           int moe_node_idx) {
+    if (!sh || !up || !down || !ids || ids->type != GGML_TYPE_I32 || ids->ne[0] > 32 || ids->ne[1] > 32) return;
+    const struct ggml_tensor * g = gate ? gate : up;
+    const int64_t n_as = up->ne[2];
+    if (!up->data || !g->data || !down->data || n_as <= 0 || n_as > 512 || down->ne[2] != n_as) return;
+    const size_t up_b = (size_t)up->ne[1]*up->nb[1], gate_b = (size_t)g->ne[1]*g->nb[1], down_b = (size_t)down->ne[1]*down->nb[1];
+
+    int exps[512];
+    int n = 0;
+    memset(sh->moe_late, 0, sizeof(sh->moe_late));
+    for (int64_t t = 0; t < ids->ne[1]; ++t) {
+        for (int64_t j = 0; j < ids->ne[0]; ++j) {
+            const int32_t e = *(const int32_t *)((const char *)ids->data + t*ids->nb[1] + j*ids->nb[0]);
+            if (e >= 0 && e < n_as) sh->moe_late[e] = 1;
+        }
+    }
+    for (int e = 0; e < (int)n_as; ++e) {
+        if (sh->moe_late[e]) { exps[n++] = e; sh->moe_late[e] = 0; }
+    }
+    ggml_moe_early_load(up->data, up_b, up->nb[2], g->data, gate_b, g->nb[2], down->data, down_b, down->nb[2],
+                        exps, n, sh->moe_late);
+    int n_late = 0;
+    for (int j = 0; j < n; ++j) if (sh->moe_late[exps[j]]) sh->moe_late_exps[n_late++] = (int16_t)exps[j];
+    sh->moe_late_up            = up->data;
+    sh->moe_late_down          = down->data;
+    sh->moe_late_n             = n_late;
+    sh->moe_late_prepared_node = moe_node_idx;
+    atomic_store(&sh->moe_late_next, 0);
+}
+
+static void ggml_moe_early_load_layer(const struct ggml_compute_params * params, const struct ggml_cgraph * cgraph, int i) {
+    struct ggml_compute_state_shared * sh = params->shared;
+    const struct ggml_tensor * node = cgraph->nodes[i];
+    const struct ggml_tensor * up   = node->src[0];
+    const struct ggml_tensor * gate = node->src[1] ? node->src[1] : up;
+    const struct ggml_tensor * ids  = node->src[3];
+    const struct ggml_tensor * down = NULL;
+    if (!sh || !ids || ids->type != GGML_TYPE_I32 || ids->ne[0] > 32 || ids->ne[1] > 32) return;
+    // If mode >= 3 already fired early at GET_ROWS before ffn_shexp (and ExFold is off),
+    // sh->moe_late[] is already populated and visible across the intervening node barriers!
+    if (sh->moe_late_prepared_node == i && sh->moe_late_up == up->data) {
+        return;
+    }
+    for (int look = 1; look <= 12 && i + look < cgraph->n_nodes; ++look) {
+        const struct ggml_tensor * nxt = cgraph->nodes[i + look];
+        if (nxt && nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids) { down = nxt->src[0]; break; }
+    }
+    const int64_t n_as = up->ne[2];
+    if (!down || !up->data || !gate->data || !down->data || n_as <= 0 || n_as > 512 || down->ne[2] != n_as) return;
+    const size_t up_b = (size_t)up->ne[1]*up->nb[1], gate_b = (size_t)gate->ne[1]*gate->nb[1], down_b = (size_t)down->ne[1]*down->nb[1];
+
+    if (params->ith == 0) {
+        // Pass -1 so sibling threads entering ggml_moe_early_load_layer never see
+        // moe_late_prepared_node == i and skip the barrier below!
+        ggml_moe_early_load_prepare_t0(sh, up, gate, down, ids, -1);
+    }
+    ggml_barrier(sh);
+
+    if (ggml_moe_early_load_mode() == 1) {
+        for (int j; sh->moe_late_n > 0 && (j = atomic_fetch_add(&sh->moe_late_next, 1)) < sh->moe_late_n; ) {
+            ggml_moe_early_read(up->data, up_b, up->nb[2], gate->data, gate_b, gate->nb[2], down->data, down_b, down->nb[2],
+                                sh->moe_late_exps[j]);
+        }
+    }
+}
+
 static inline int ggml_moe_local_q_enabled(void) {
     static int g_val = -1;
     if (g_val < 0) {
@@ -20325,6 +20422,7 @@ static void ggml_compute_forward_mul_mat_id(
             } else {
                 for (int s = 0; s < n_active; ++s) order[n_ord++] = s;
             }
+            ggml_moe_late_last(params, src0->data, act_exp, order, n_ord);
             const int cpe = ggml_moe_choose_cpe(n_active, nth, ne01);
             const int total_chunks = n_active * cpe;
             atomic_int * counter = &params->shared->mm_chunk[node_n & 63].v;
@@ -20841,6 +20939,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             } else {
                 for (int s = 0; s < n_active; ++s) order[n_ord++] = s;
             }
+            ggml_moe_late_last(params, src0_1->data, act_exp, order, n_ord);
             const float limit            = *(const float *)(dst->op_params + 1);
             const float situ_beta        = *(const float *)(dst->op_params + 2);
             const float situ_beta_linear = *(const float *)(dst->op_params + 3);
@@ -30910,6 +31009,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     }
                     ggml_barrier(params->shared);
                 }
+                if (ggml_moe_early_load_mode() > 0) {
+                    ggml_moe_early_load_layer(params, cgraph, i); // after ExFold, which can change the ids
+                }
                 if (ggml_base_cal_enabled()) {
                     if (params->ith == 0) {
                         ggml_base_cal_on_input_prep(tensor->src[0], tensor->src[2]);
@@ -31032,6 +31134,30 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_GET_ROWS:
             {
+                if (params->ith == 0 && !ggml_exfold_is_enabled() && ggml_moe_early_load_mode() >= 3 &&
+                    tensor->src[1] && tensor->src[1]->type == GGML_TYPE_I32 &&
+                    tensor->src[1]->ne[0] <= 32 && tensor->src[1]->ne[1] <= 32) {
+                    const struct ggml_tensor * ids = tensor->src[1];
+                    const struct ggml_tensor * up = NULL;
+                    const struct ggml_tensor * gate = NULL;
+                    const struct ggml_tensor * down = NULL;
+                    int moe_idx = -1;
+                    for (int look = 1; look <= 48 && i + look < cgraph->n_nodes; ++look) {
+                        const struct ggml_tensor * nxt = cgraph->nodes[i + look];
+                        if (!nxt) continue;
+                        if (!up && nxt->op == GGML_OP_MOE_FUSED_UP_GATE && nxt->src[3] == ids) {
+                            up = nxt->src[0];
+                            gate = nxt->src[1];
+                            moe_idx = i + look;
+                        } else if (up && nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids) {
+                            down = nxt->src[0];
+                            break;
+                        }
+                    }
+                    if (up && down && moe_idx >= 0) {
+                        ggml_moe_early_load_prepare_t0(params->shared, up, gate, down, ids, moe_idx);
+                    }
+                }
 #ifdef _WIN32
                 if (params->ith == 0 && !ggml_exfold_is_enabled() && tensor->src[1] && tensor->src[1]->ne[0] <= 32) {
                     extern int ggml_win_moe_prefetch_mode(void);
@@ -33628,6 +33754,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.shared=*/ state->shared,
         /*.pp_quant=*/ (pp_mode > 0 || hc_norm_q) ? &pp_record : NULL,
     };
+    if (state->ith == 0) {
+        state->shared->moe_late_prepared_node = -1;
+    }
 
 #if GGML_USE_IQK_MULMAT
     const int pp_q7_active = (g_pp_q7_act > 0 && state->shared->n_batch >= 32) ? 1 : 0;

@@ -2676,7 +2676,9 @@ llm_expert_gating_func_type   gating_op,
         }
         static const bool win_shexp_first = []() {
             const char * env = std::getenv("GGML_WIN_MOE_PREFETCH");
-            return env != nullptr && std::atoi(env) >= 4;
+            if (env != nullptr && std::atoi(env) >= 4) return true;
+            const char * e2 = std::getenv("GGML_MOE_EARLY_LOAD");
+            return e2 != nullptr && std::atoi(e2) >= 3;
         }();
         const bool defer_routed_expand = win_shexp_first && !split_up_shexp && up_shexp && gate_shexp && down_shexp;
         if (!defer_routed_expand) {

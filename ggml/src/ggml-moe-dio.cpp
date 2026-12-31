@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bitset>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -1112,6 +1113,245 @@ void ggml_moe_dio_unregister_mapping(const void * base) {
             return;
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Early load (GGML_MOE_EARLY_LOAD), see ggml-moe-dio.h
+// ---------------------------------------------------------------------------------------------------
+extern "C++" {
+namespace {
+
+struct early_loader {
+    static constexpr int    MAX_RANGES = 64;        // mode 1/2: up to 3/expert; mode 3: batched ranges for whole layer
+    static constexpr size_t MAX_GAP    = 64 * 1024; // packed files: read the padding too, as one range
+    struct job {
+        int64_t      t0;
+        uint64_t     gen;
+        int          n;
+        const char * ptr[MAX_RANGES];
+        size_t       len[MAX_RANGES];
+
+        void add(const void * base, size_t stride, size_t bytes, int e) {
+            if (!base || bytes == 0) return;
+            const char * p = static_cast<const char *>(base) + (size_t)e * stride;
+            if (n > 0) {
+                const char * end = ptr[n - 1] + len[n - 1];
+                if (p >= end && (size_t)(p - end) <= MAX_GAP) { len[n - 1] = (size_t)(p - ptr[n - 1]) + bytes; return; }
+            }
+            if (n < MAX_RANGES) {
+                ptr[n] = p;
+                len[n] = bytes;
+                ++n;
+            }
+        }
+    };
+
+    int  mode = 0;
+    bool stop = false;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<job> queue;
+    std::vector<std::thread> workers;
+    std::atomic<uint32_t> touched{0};
+    std::atomic<uint64_t> cur_gen{0};
+    int      debug = 0;     // GGML_MOE_EARLY_DEBUG=1: print counters every 4000 layers
+    int64_t  n_layers = 0, n_experts = 0, n_missing = 0, n_dropped = 0;
+    std::atomic<int64_t> n_jobs{0}, wait_us{0}, call_us{0};
+
+#if defined(_WIN32)
+    struct range { PVOID addr; SIZE_T bytes; };  // WIN32_MEMORY_RANGE_ENTRY
+    typedef BOOL (WINAPI *prefetch_t)(HANDLE, ULONG_PTR, range *, ULONG);
+    prefetch_t fn = nullptr;
+#endif
+
+    early_loader() {
+        const char * env = std::getenv("GGML_MOE_EARLY_LOAD");
+        mode = env ? std::max(0, std::min(4, std::atoi(env))) : 0;
+        if (mode == 0) return;
+        debug = std::getenv("GGML_MOE_EARLY_DEBUG") ? 1 : 0;
+#if defined(_WIN32)
+        if (HMODULE k32 = GetModuleHandleA("kernel32.dll")) {
+            fn = reinterpret_cast<prefetch_t>(reinterpret_cast<void *>(GetProcAddress(k32, "PrefetchVirtualMemory")));
+        }
+        if (!fn) { mode = 0; return; }
+#elif !defined(__linux__)
+        mode = 0;
+        return;
+#endif
+        const char * nenv = std::getenv("GGML_MOE_EARLY_THREADS");
+        const int def_n = (mode == 3) ? 2 : 4;
+        const int n = mode >= 2 ? std::max(1, std::min(16, nenv ? std::atoi(nenv) : def_n)) : 0;
+        for (int i = 0; i < n; ++i) workers.emplace_back([this]() { loop(); });
+        std::fprintf(stderr, "moe early load: mode=%d threads=%d\n", mode, n);
+    }
+
+    ~early_loader() {
+        { std::lock_guard<std::mutex> lk(mtx); stop = true; }
+        cv.notify_all();
+        for (auto & w : workers) if (w.joinable()) w.join();
+    }
+
+    static int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void run(const job & j) {
+#if defined(_WIN32)
+        range r[MAX_RANGES];
+        for (int i = 0; i < j.n; ++i) r[i] = { const_cast<char *>(j.ptr[i]), j.len[i] };
+        fn(GetCurrentProcess(), (ULONG_PTR)j.n, r, 0);
+#elif defined(__linux__)
+        for (int i = 0; i < j.n; ++i) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(j.ptr[i]);
+            const uintptr_t a = p & ~(uintptr_t)4095;
+            ::madvise(reinterpret_cast<void *>(a), p + j.len[i] - a, MADV_WILLNEED);
+        }
+#endif
+        if (mode == 2 || mode == 4) {
+            uint32_t acc = 0;
+            for (int i = 0; i < j.n; ++i) {
+                for (size_t o = 0; o < j.len[i]; o += 4096) acc += *(const volatile uint8_t *)(j.ptr[i] + o);
+            }
+            touched.fetch_add(acc, std::memory_order_relaxed);
+        }
+    }
+
+    void loop() {
+#if defined(_WIN32)
+        if (mode >= 3) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+#endif
+        for (;;) {
+            job j;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [this]() { return stop || !queue.empty(); });
+                if (stop) return;
+                j = queue.front();
+                queue.pop_front();
+            }
+            if (mode >= 3 && j.gen != cur_gen.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (!debug) { run(j); continue; }
+            const int64_t t1 = now_us();
+            run(j);
+            wait_us += t1 - j.t0;
+            call_us += now_us() - t1;
+            ++n_jobs;
+        }
+    }
+};
+
+early_loader & get_early_loader() {
+    static early_loader inst;
+    return inst;
+}
+
+} // namespace
+} // extern "C++"
+
+int ggml_moe_early_load_mode(void) {
+    return get_early_loader().mode;
+}
+
+void ggml_moe_early_load(
+        const void * up_data,   size_t up_bytes,   size_t up_stride,
+        const void * gate_data, size_t gate_bytes, size_t gate_stride,
+        const void * down_data, size_t down_bytes, size_t down_stride,
+        const int  * exps, int n, uint8_t * late) {
+    auto & L = get_early_loader();
+    if (L.mode == 0 || n <= 0 || n > DIO_MAX_EXPERTS) return;
+    uint8_t in_ram[DIO_MAX_EXPERTS];
+    std::memset(in_ram, 1, (size_t)n);
+    // The residency probe takes one stride: probe each tensor on its own when the strides differ.
+    const bool packed = up_stride == gate_stride && up_stride == down_stride;
+    if (packed) {
+        os_probe_residency_roles(up_data, up_bytes, gate_data, gate_bytes, down_data, down_bytes,
+                                 up_stride, exps, n, in_ram);
+    } else {
+        uint8_t a[DIO_MAX_EXPERTS], b[DIO_MAX_EXPERTS];
+        std::memset(a, 1, (size_t)n);
+        std::memset(b, 1, (size_t)n);
+        os_probe_residency_roles(up_data, up_bytes, up_data, up_bytes, up_data, up_bytes, up_stride, exps, n, in_ram);
+        os_probe_residency_roles(gate_data, gate_bytes, gate_data, gate_bytes, gate_data, gate_bytes, gate_stride, exps, n, a);
+        os_probe_residency_roles(down_data, down_bytes, down_data, down_bytes, down_data, down_bytes, down_stride, exps, n, b);
+        for (int i = 0; i < n; ++i) in_ram[i] = in_ram[i] && a[i] && b[i];
+    }
+
+    const uint64_t gen = (L.mode >= 3) ? (L.cur_gen.fetch_add(1, std::memory_order_acq_rel) + 1) : 0;
+    if (L.mode >= 3) {
+        // Drop any stale queued jobs from earlier finished layers so background threads
+        // work 100% on the current layer (eliminates 14-24 ms queue backlog!).
+        std::lock_guard<std::mutex> lk(L.mtx);
+        if (!L.queue.empty()) {
+            L.n_dropped += (int64_t)L.queue.size();
+            L.queue.clear();
+        }
+    }
+
+    if (L.mode == 3) {
+        // Mode 3: pack ALL missing experts of this layer into ONE batched PrefetchVirtualMemory job
+        early_loader::job bj;
+        bj.n   = 0;
+        bj.gen = gen;
+        bj.t0  = L.debug ? early_loader::now_us() : 0;
+        for (int i = 0; i < n; ++i) {
+            if (in_ram[i]) continue;
+            late[exps[i]] = 1;
+            ++L.n_missing;
+            bj.add(up_data,   up_stride,   up_bytes,   exps[i]);
+            bj.add(gate_data, gate_stride, gate_bytes, exps[i]);
+            bj.add(down_data, down_stride, down_bytes, exps[i]);
+        }
+        if (bj.n > 0) {
+            { std::lock_guard<std::mutex> lk(L.mtx); L.queue.push_back(bj); }
+            L.cv.notify_one();
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            if (in_ram[i]) continue;
+            late[exps[i]] = 1;
+            ++L.n_missing;
+            if (L.mode < 2) continue;
+            early_loader::job j;
+            j.n   = 0;
+            j.gen = gen;
+            j.t0  = L.debug ? early_loader::now_us() : 0;
+            j.add(up_data,   up_stride,   up_bytes,   exps[i]);
+            j.add(gate_data, gate_stride, gate_bytes, exps[i]);
+            j.add(down_data, down_stride, down_bytes, exps[i]);
+            { std::lock_guard<std::mutex> lk(L.mtx); L.queue.push_back(j); }
+            L.cv.notify_one();
+        }
+    }
+    if (L.debug) {
+        L.n_experts += n;
+        if (++L.n_layers % 4000 == 0) {
+            const double jobs = (double)std::max<int64_t>(1, L.n_jobs.load());
+            std::fprintf(stderr, "moe early load: layers=%lld experts=%.2f missing=%.3f per layer, queue %.0f us + call %.0f us per read (dropped=%lld)\n",
+                    (long long)L.n_layers, (double)L.n_experts / L.n_layers, (double)L.n_missing / L.n_layers,
+                    L.wait_us.load() / jobs, L.call_us.load() / jobs, (long long)L.n_dropped);
+        }
+    }
+}
+
+void ggml_moe_early_read(
+        const void * up_data,   size_t up_bytes,   size_t up_stride,
+        const void * gate_data, size_t gate_bytes, size_t gate_stride,
+        const void * down_data, size_t down_bytes, size_t down_stride, int e) {
+    auto & L = get_early_loader();
+    early_loader::job j;
+    j.n = 0;
+    j.add(up_data,   up_stride,   up_bytes,   e);
+    j.add(gate_data, gate_stride, gate_bytes, e);
+    j.add(down_data, down_stride, down_bytes, e);
+    if (!L.debug) { L.run(j); return; }
+    const int64_t t0 = early_loader::now_us();
+    L.run(j);
+    L.call_us += early_loader::now_us() - t0;
+    ++L.n_jobs;
 }
 
 bool ggml_moe_dio_enabled(void) {
