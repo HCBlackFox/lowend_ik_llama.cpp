@@ -17,6 +17,7 @@ param(
     [switch]$ExFold,
     [switch]$Base,
     [switch]$Fast,
+    [switch]$Fast64k,
     [switch]$Fast48k,
     [switch]$DynMtp,
     [switch]$RidgeFill,
@@ -34,7 +35,7 @@ Desktop launcher for Qwen4-35B-A3B (32 GB RAM, Intel Coffee Lake / AVX2, Clang T
 Modes:
   (default)             Lossless desktop profile (HC Package 1 + PP stack + MTP Dynamic-d2t/Prob +
                         AVX2 SIMD argmax + DeltaLog24 + async PLE prefetch, DIO=0, MTP_SURVIVAL=0).
-  -FullVocab            Full 248k target vocab + 64k/12k-Cyrillic MTP vocab (multilingual / Ukrainian).
+  -FullVocab            Full 248k target vocab (now the default; kept for compatibility).
   -Lossless             100% bit-exact original GGUF, full 248k vocab, FP32 DeltaNet checkpoints.
   -ExFold               ExFold unified MoE expert folding (P_PP=4 with PP_PROTECT=16, P_TG=6, D_TG=18
                         via lowend\calibration\qwen4_exfold.bin: +11-18% PP, 0.065 KL).
@@ -42,7 +43,8 @@ Modes:
                         E_TG=0.97 / E_PP=0.85 / PP_PROTECT=16 via lowend\calibration\qwen4_base_r128.bin:
                         -13% unique TG experts, 0.039 PP KL / 0.064 TG KL, <1.1% dPPL).
   -Fast                 ExFold + lenient MTP accept (p=0.50, replaces destructive -ser).
-  -Fast48k              Shrink target vocab shortlist from 64k to 48k (ignored if -FullVocab).
+  -Fast64k              Opt-in 64k target vocab shortlist (lossy for tokens >=65536 / PLE n-grams).
+  -Fast48k              Opt-in 48k target vocab shortlist (lossy for tokens >=49152 / PLE n-grams).
   -DynMtp               Dynamic MTP drafting (mtp:n_max=5,p_min=0.70, dyn_base=3, dyn_p=0.90).
   -RidgeFill            Opt-in lossy RidgeFill v2 long-prompt PP (+34-49% PP, ~90% Top-1, +323 MiB RAM;
                         requires a local v2 projector .bin, disables ExFold P_PP automatically).
@@ -239,20 +241,7 @@ if ($Fast) {
     $SpecArg = "mtp:n_max=5,p_min=0.70"
 }
 
-if ($FullVocab) {
-    $env:GGML_TARGET_VOCAB_LIMIT = "0"
-    if ($FullMtpVocab) {
-        $env:GGML_MTP_VOCAB_LIMIT = "0"
-        $env:GGML_MTP_VOCAB_CYR = "0"
-        $env:GGML_MTP_DYN_D2T = "0"
-    } else {
-        $env:GGML_MTP_VOCAB_LIMIT = "65536"
-        $env:GGML_MTP_VOCAB_CYR = "12288"
-        $env:GGML_MTP_DYN_D2T = "1"
-        $env:GGML_MTP_D2T_V0 = "65536"
-        $env:GGML_MTP_D2T_V1 = "16384"
-    }
-} else {
+if (-not $FullVocab -and ($Fast64k -or $Fast48k)) {
     $env:GGML_TARGET_VOCAB_LIMIT = if ($Fast48k) { "49152" } else { "65536" }
     if ($FullMtpVocab) {
         $env:GGML_MTP_VOCAB_LIMIT = "0"
@@ -263,6 +252,19 @@ if ($FullVocab) {
         $env:GGML_MTP_VOCAB_CYR = "0"
         $env:GGML_MTP_DYN_D2T = "1"
         $env:GGML_MTP_D2T_V0 = "32768"
+        $env:GGML_MTP_D2T_V1 = "16384"
+    }
+} else {
+    $env:GGML_TARGET_VOCAB_LIMIT = "0"
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"
+        $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "65536"
+        $env:GGML_MTP_VOCAB_CYR = "12288"
+        $env:GGML_MTP_DYN_D2T = "1"
+        $env:GGML_MTP_D2T_V0 = "65536"
         $env:GGML_MTP_D2T_V1 = "16384"
     }
 }

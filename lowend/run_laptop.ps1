@@ -5,6 +5,9 @@ param(
     [int]$Ctx = 32768,
     [int]$Port = 8080,
     [string]$ReasoningEffort = "",
+    [int]$ReasoningBudget = -1,
+    [string]$SlotDir = "",
+    [string]$RestoreSlot = "pi_init.bin",
     [string]$LockRAM = "0",
     [switch]$NoTrimRAM,
     [switch]$NoDio,
@@ -17,6 +20,7 @@ param(
     [switch]$ExFold,
     [switch]$Base,
     [switch]$Fast,
+    [switch]$Fast64k,
     [switch]$Fast48k,
     [switch]$DynMtp,
     [switch]$NoPromptCache,
@@ -39,9 +43,10 @@ Modes:
   -Base -Fast              Aggressive B1 BASE PP (E_PP=0.50, D_PP=80, L1..38, Q7=1) + lenient MTP.
   -Fast                    ExFold (P_PP=3) + lenient MTP accept (p=0.50).
   -Lossless                100% lossless: original GGUF, full 248k target vocab, FP32 DeltaNet ckpt.
-  -FullVocab               Full 248k target vocab + 64k/12k-Cyrillic MTP vocab.
+  -FullVocab               Full 248k target vocab (now the default; kept for compatibility).
   -FullMtpVocab            Full 248k MTP draft vocab.
-  -Fast48k                 48k target vocab shortlist.
+  -Fast64k                 Opt-in 64k target vocab shortlist (lossy for tokens >=65536 / PLE n-grams).
+  -Fast48k                 Opt-in 48k target vocab shortlist (lossy for tokens >=49152 / PLE n-grams).
   -DynMtp                  Dynamic MTP n_max=5 (base 3, p=0.90).
 
 Options:
@@ -52,6 +57,9 @@ Options:
   -Ctx <int>               Context size in tokens (default: $Ctx).
   -Port <int>              HTTP server port on 127.0.0.1 (default: $Port).
   -ReasoningEffort <str>   Pass --reasoning-effort (e.g. low, medium, high).
+  -ReasoningBudget <int>   Cap thinking tokens via --reasoning-budget (e.g. 8192; -1 = unlimited).
+  -SlotDir <path>          Directory for --slot-save-path (default: <model_dir>\slots).
+  -RestoreSlot <file>      Auto-restore this slot file on startup if present (default: pi_init.bin; "" to skip).
   -LockRAM <str>           Tiered Zipfian VirtualLock MiB, e.g. auto, 6000, 8500 (default: 0).
   -NoDio                   Disable Direct I/O v3 streaming (use standard mmap).
   -NoTrimRAM               Skip lowend\trim_ram.ps1 before loading.
@@ -250,20 +258,20 @@ if ($Fast) {
     $SpecArg = "mtp:n_max=5,p_min=0.70"
 }
 
-if ($FullVocab) {
-    $env:GGML_TARGET_VOCAB_LIMIT = "0"
-    if ($FullMtpVocab) {
-        $env:GGML_MTP_VOCAB_LIMIT = "0"; $env:GGML_MTP_VOCAB_CYR = "0"; $env:GGML_MTP_DYN_D2T = "0"
-    } else {
-        $env:GGML_MTP_VOCAB_LIMIT = "65536"; $env:GGML_MTP_VOCAB_CYR = "12288"
-        $env:GGML_MTP_DYN_D2T = "1"; $env:GGML_MTP_D2T_V0 = "65536"; $env:GGML_MTP_D2T_V1 = "16384"
-    }
-} else {
+if (-not $FullVocab -and ($Fast64k -or $Fast48k)) {
     $env:GGML_TARGET_VOCAB_LIMIT = if ($Fast48k) { "49152" } else { "65536" }
     if ($FullMtpVocab) {
         $env:GGML_MTP_VOCAB_LIMIT = "0"; $env:GGML_MTP_VOCAB_CYR = "0"; $env:GGML_MTP_DYN_D2T = "0"
     } else {
         $env:GGML_MTP_VOCAB_LIMIT = "65536"; $env:GGML_MTP_VOCAB_CYR = "0"
+        $env:GGML_MTP_DYN_D2T = "1"; $env:GGML_MTP_D2T_V0 = "65536"; $env:GGML_MTP_D2T_V1 = "16384"
+    }
+} else {
+    $env:GGML_TARGET_VOCAB_LIMIT = "0"
+    if ($FullMtpVocab) {
+        $env:GGML_MTP_VOCAB_LIMIT = "0"; $env:GGML_MTP_VOCAB_CYR = "0"; $env:GGML_MTP_DYN_D2T = "0"
+    } else {
+        $env:GGML_MTP_VOCAB_LIMIT = "65536"; $env:GGML_MTP_VOCAB_CYR = "12288"
         $env:GGML_MTP_DYN_D2T = "1"; $env:GGML_MTP_D2T_V0 = "65536"; $env:GGML_MTP_D2T_V1 = "16384"
     }
 }
@@ -316,18 +324,48 @@ $ikArgs = @(
     "--top-k", "20"
     "--min-p", "0.0"
 )
+$slotDirResolved = ""
 if ($NoPromptCache) {
     $ikArgs += @("--ctx-checkpoints", "0")
 } else {
     $ckptDir = Join-Path $env:TEMP "qwen4_ctx_ckpts"
     New-Item -ItemType Directory -Force -Path $ckptDir | Out-Null
+    $slotDirResolved = if ($SlotDir -ne "") { $SlotDir } else { Join-Path (Split-Path -Parent $ModelPath) "slots" }
+    New-Item -ItemType Directory -Force -Path $slotDirResolved | Out-Null
     $ikArgs += @("--ctx-checkpoints", "16", "--ctx-checkpoints-interval", "256", "--ctx-ckpt-live-n", "1", "--ctx-ckpt-spill-dir", "`"$ckptDir`"")
+    $ikArgs += @("--slot-save-path", "`"$slotDirResolved`"")
 }
 if ($Fast -and -not $UseExFold) { $ikArgs += @("-ser", "5,0.40") }
 if ($ReasoningEffort -ne "") { $ikArgs += @("--reasoning-effort", $ReasoningEffort) }
+if ($ReasoningBudget -ge 0)  { $ikArgs += @("--reasoning-budget", "$ReasoningBudget") }
 if ($NoWebUI) { $ikArgs += @("--webui", "none") }
 
 Write-Host "Starting Laptop server ($ExePath, -t $Threads, -c $Ctx, DIO=$($env:GGML_PP_MOE_DIO)) ..."
 $p = Start-Process -FilePath $ExePath -WorkingDirectory $BinDir -ArgumentList $ikArgs -NoNewWindow -PassThru
 try { $p.PriorityClass = 'High' } catch {}
+
+if (-not $NoPromptCache -and $RestoreSlot -ne "" -and $slotDirResolved -ne "") {
+    $slotFile = Join-Path $slotDirResolved $RestoreSlot
+    if (Test-Path $slotFile) {
+        Write-Host "Waiting for server to auto-restore slot '$RestoreSlot'..." -ForegroundColor Cyan
+        $ready = $false
+        for ($i = 0; $i -lt 300; $i++) {
+            if ($p.HasExited) { break }
+            try {
+                $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2
+                if ($h.status -eq "ok") { $ready = $true; break }
+            } catch {}
+            Start-Sleep -Milliseconds 300
+        }
+        if ($ready) {
+            try {
+                $body = [System.Text.Encoding]::UTF8.GetBytes((@{ filename = $RestoreSlot } | ConvertTo-Json -Compress))
+                $r = Invoke-RestMethod "http://127.0.0.1:$Port/slots/0?action=restore" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 120
+                Write-Host ("Auto-restored slot '{0}': {1} tokens ({2:N1} MiB) in {3:N0} ms" -f $RestoreSlot, $r.n_restored, ($r.n_read / 1MB), $r.timings.restore_ms) -ForegroundColor Green
+            } catch {
+                Write-Warning "Failed to auto-restore slot '$RestoreSlot': $_"
+            }
+        }
+    }
+}
 $p.WaitForExit()
