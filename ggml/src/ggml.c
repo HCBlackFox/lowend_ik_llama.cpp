@@ -28719,6 +28719,51 @@ static int ggml_compare_i32(const void * a, const void * b) {
     return (x > y) - (x < y);
 }
 
+static void ggml_sort_i32_fast(int32_t * a, int n) {
+    if (n <= 1) return;
+    if (n <= 32) {
+        for (int i = 1; i < n; ++i) {
+            int32_t v = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; --j; }
+            a[j + 1] = v;
+        }
+        return;
+    }
+    int32_t mn = a[0], mx = a[0];
+    for (int i = 1; i < n; ++i) {
+        if (a[i] < mn) mn = a[i];
+        if (a[i] > mx) mx = a[i];
+    }
+    if (mn >= 0 && mx < (1 << 24) && n <= 4096) {
+        int32_t tmp[4096];
+        uint32_t cnt[256];
+        memset(cnt, 0, sizeof(cnt));
+        for (int i = 0; i < n; ++i) ++cnt[a[i] & 0xFF];
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+        for (int i = 0; i < n; ++i) tmp[cnt[a[i] & 0xFF]++] = a[i];
+
+        memset(cnt, 0, sizeof(cnt));
+        for (int i = 0; i < n; ++i) ++cnt[(tmp[i] >> 8) & 0xFF];
+        sum = 0;
+        for (int b = 0; b < 256; ++b) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+        if (mx < (1 << 16)) {
+            for (int i = 0; i < n; ++i) a[cnt[(tmp[i] >> 8) & 0xFF]++] = tmp[i];
+        } else {
+            int32_t tmp2[4096];
+            for (int i = 0; i < n; ++i) tmp2[cnt[(tmp[i] >> 8) & 0xFF]++] = tmp[i];
+            memset(cnt, 0, sizeof(cnt));
+            for (int i = 0; i < n; ++i) ++cnt[(tmp2[i] >> 16) & 0xFF];
+            sum = 0;
+            for (int b = 0; b < 256; ++b) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+            for (int i = 0; i < n; ++i) a[cnt[(tmp2[i] >> 16) & 0xFF]++] = tmp2[i];
+        }
+        return;
+    }
+    qsort(a, (size_t)n, sizeof(int32_t), ggml_compare_i32);
+}
+
 static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
     const struct ggml_tensor * src  = dst->src[0];
@@ -28756,7 +28801,7 @@ static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_para
                 const float * x = (const float *)((const char *)src->data + i1*src->nb[1]);
                 for (int j = 0; j < ntopk; ++j) if (x[t[j]] == 0.0f) cols[nc++] = t[j];
             }
-            qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
+            ggml_sort_i32_fast(cols, nc);
             for (int j = 0; j < nc; ++j) y[j] = cols[j];
             continue;
         }
@@ -28783,7 +28828,7 @@ static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_para
         for (int j = 0; j < ntopk; ++j) {
             if (t[j] < n) cols[nc++] = t[j];
         }
-        qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
+        ggml_sort_i32_fast(cols, nc);
         for (int j = 0; j < nc; ++j) y[idx++] = ne00 + cols[j];
     }
 }
@@ -31226,6 +31271,35 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     iqk_topk_moe(cgraph->nodes[i]->ne[0], cgraph->nodes[i+4]->ne[1], cgraph->nodes[i]->ne[1],
                             (const float *)cgraph->nodes[i]->data, (float *)cgraph->nodes[i+4]->data, (int32_t *)cgraph->nodes[i+3]->data,
                             params->ith, params->nth);
+                    if (!ggml_exfold_is_enabled() && ggml_moe_early_load_mode() >= 3) {
+                        const struct ggml_tensor * ids = cgraph->nodes[i+3];
+                        if (ids && ids->type == GGML_TYPE_I32 && ids->ne[0] <= 32 && ids->ne[1] <= 32) {
+                            if (ids->ne[1] > 1) {
+                                ggml_barrier(params->shared);
+                            }
+                            if (params->ith == 0) {
+                                const struct ggml_tensor * up = NULL;
+                                const struct ggml_tensor * gate = NULL;
+                                const struct ggml_tensor * down = NULL;
+                                int moe_idx = -1;
+                                for (int look = 5; look <= 52 && i + look < cgraph->n_nodes; ++look) {
+                                    const struct ggml_tensor * nxt = cgraph->nodes[i + look];
+                                    if (!nxt) continue;
+                                    if (!up && nxt->op == GGML_OP_MOE_FUSED_UP_GATE && nxt->src[3] == ids) {
+                                        up = nxt->src[0];
+                                        gate = nxt->src[1];
+                                        moe_idx = i + look;
+                                    } else if (up && nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids) {
+                                        down = nxt->src[0];
+                                        break;
+                                    }
+                                }
+                                if (up && down && moe_idx >= 0) {
+                                    ggml_moe_early_load_prepare_t0(params->shared, up, gate, down, ids, moe_idx);
+                                }
+                            }
+                        }
+                    }
                     i += 4;
                 } else if (fusion && i + 1 < cgraph->n_nodes &&
                         cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT &&

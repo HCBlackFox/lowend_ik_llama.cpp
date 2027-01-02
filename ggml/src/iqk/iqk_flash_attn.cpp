@@ -142,6 +142,151 @@ bool iqk_fa_indexed_kv_heads_rows(int int_type_k, int int_type_v, int Dk, int Dv
     }
     return true;
 }
+// L2-resident sparse QSA head-cell runner (256-row chunks, zero-copy on contiguous runs >= 32).
+// Accumulates unnormalized (R_acc, M_acc, S_acc) across arbitrary sorted cell lists for nq_g queries.
+struct iqk_fa_sparse_scratch {
+    std::vector<char>        k_buf;
+    std::vector<char>        v_buf;
+    std::vector<ggml_fp16_t> m_buf;
+    std::vector<float>       tmp;
+    std::vector<float>       q_batch;
+    std::vector<float>       acc;
+    std::vector<int32_t>     cells[4];
+    std::vector<int32_t>     common;
+    std::vector<int32_t>     diff[4];
+    ggml_fp16_t              zero_mask[512];
+    bool                     zero_init = false;
+
+    void ensure(size_t k_head_b, size_t v_head_b, int max_nq, int Dk, int Dv) {
+        if (!zero_init) {
+            std::memset(zero_mask, 0, sizeof(zero_mask));
+            zero_init = true;
+        }
+        const size_t need_k = 256 * k_head_b;
+        const size_t need_v = 256 * v_head_b;
+        if (k_buf.size() < need_k) k_buf.resize(need_k);
+        if (v_buf.size() < need_v) v_buf.resize(need_v);
+        if (m_buf.size() < 256)    m_buf.resize(256);
+        const size_t need_tmp = (size_t)max_nq * (size_t)(Dv + 2);
+        if (tmp.size() < need_tmp) tmp.resize(need_tmp);
+        const size_t need_q = (size_t)max_nq * (size_t)Dk;
+        if (q_batch.size() < need_q) q_batch.resize(need_q);
+        if (acc.size() < need_tmp) acc.resize(need_tmp);
+    }
+};
+
+static bool iqk_fa_run_head_cells(
+        int int_type_k, int int_type_v, int Dk, int Dv,
+        int nq_g, int stride_q_g,
+        const float * q_g,
+        const char * k_head, int stride_k, size_t k_head_b,
+        const char * v_head, int stride_v, size_t v_head_b,
+        bool same_kv,
+        const int32_t * cells, int n_cells,
+        float scale, float softcap,
+        float * R_acc, float * M_acc, float * S_acc,
+        iqk_fa_sparse_scratch & sc) {
+    if (n_cells <= 0) return true;
+    const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t h_inf  = ggml_fp32_to_fp16(-INFINITY);
+    float * tmp_R = sc.tmp.data();
+    float * tmp_M = tmp_R + (size_t)nq_g * Dv;
+    float * tmp_S = tmp_M + nq_g;
+
+    int p = 0;
+    while (p < n_cells) {
+        // Check for a contiguous run of >= 32 cells -> zero-copy directly from KV cache!
+        int run = 1;
+        const int max_run = std::min(512, n_cells - p);
+        const int32_t c0 = cells[p];
+        while (run < max_run && cells[p + run] == c0 + run) ++run;
+        if (run >= 32) {
+            const int run32 = (run / 32) * 32;
+            if (!iqk_flash_attn_impl(int_type_k, int_type_v, Dk, Dv, nq_g, run32,
+                    stride_q_g, stride_k, stride_v, 0, Dv,
+                    q_g,
+                    k_head + (size_t)c0 * stride_k,
+                    same_kv ? (k_head + (size_t)c0 * stride_k) : (v_head + (size_t)c0 * stride_v),
+                    sc.zero_mask, nullptr, 0, scale, softcap,
+                    tmp_R, tmp_M, tmp_S)) {
+                return false;
+            }
+            for (int j = 0; j < nq_g; ++j) {
+                accumulate_qkv(Dv, M_acc[j], S_acc[j], tmp_M[j], tmp_S[j], R_acc + (size_t)j * Dv, tmp_R + (size_t)j * Dv);
+            }
+            p += run32;
+            continue;
+        }
+
+        // Gather up to 256 non-contiguous cells into L2-resident k_buf/v_buf (~138 KB)
+        int cnt = 0;
+        char * kb = sc.k_buf.data();
+        char * vb = sc.v_buf.data();
+        while (p < n_cells && cnt < 256) {
+            // Stop early if a >= 64 contiguous run starts and we already have a multiple of 32
+            if (cnt >= 32 && (cnt & 31) == 0 && p + 64 <= n_cells && cells[p + 63] == cells[p] + 63) {
+                break;
+            }
+            const int32_t cid = cells[p++];
+            std::memcpy(kb + (size_t)cnt * k_head_b, k_head + (size_t)cid * stride_k, k_head_b);
+            if (!same_kv) {
+                std::memcpy(vb + (size_t)cnt * v_head_b, v_head + (size_t)cid * stride_v, v_head_b);
+            }
+            ++cnt;
+        }
+        const int nk_pad = 32 * ((cnt + 31) / 32);
+        const ggml_fp16_t * m_ptr = sc.zero_mask;
+        if (nk_pad > cnt) {
+            for (int j = 0; j < cnt; ++j) sc.m_buf[j] = h_zero;
+            for (int j = cnt; j < nk_pad; ++j) {
+                sc.m_buf[j] = h_inf;
+                std::memset(kb + (size_t)j * k_head_b, 0, k_head_b);
+                if (!same_kv) {
+                    std::memset(vb + (size_t)j * v_head_b, 0, v_head_b);
+                }
+            }
+            m_ptr = sc.m_buf.data();
+        }
+        if (!iqk_flash_attn_impl(int_type_k, int_type_v, Dk, Dv, nq_g, nk_pad,
+                stride_q_g, (int)k_head_b, (int)v_head_b, 0, Dv,
+                q_g, kb, same_kv ? kb : vb, m_ptr, nullptr, 0, scale, softcap,
+                tmp_R, tmp_M, tmp_S)) {
+            return false;
+        }
+        for (int j = 0; j < nq_g; ++j) {
+            accumulate_qkv(Dv, M_acc[j], S_acc[j], tmp_M[j], tmp_S[j], R_acc + (size_t)j * Dv, tmp_R + (size_t)j * Dv);
+        }
+    }
+    return true;
+}
+
+static inline void iqk_fa_finalize_head(
+        int Dv, int rk2, const float * R_acc, const float * M_acc, const float * S_acc,
+        const float * sinks_head, float * qkv_out, size_t nb1_f) {
+    for (int j = 0; j < rk2; ++j) {
+        float * dst = qkv_out + (size_t)j * nb1_f;
+        const float * src = R_acc + (size_t)j * Dv;
+        float M = M_acc[j];
+        float S = S_acc[j];
+        if (M == -INFINITY) {
+            std::memset(dst, 0, (size_t)Dv * sizeof(float));
+            continue;
+        }
+        if (sinks_head) {
+            const float s = sinks_head[j];
+            if (s > M) {
+                const float c = expf(M - s);
+                S = S * c + 1.0f;
+                const float norm = (S > 0.0f) ? (c / S) : 0.0f;
+                for (int d = 0; d < Dv; ++d) dst[d] = src[d] * norm;
+                continue;
+            }
+            S += expf(s - M);
+        }
+        const float norm = (S > 0.0f) ? (1.0f / S) : 0.0f;
+        for (int d = 0; d < Dv; ++d) dst[d] = src[d] * norm;
+    }
+}
 }
 
 // Split-K for GQA: the KV cache of every KV head is cut into chunks of nk rows (multiple of 32),
@@ -438,6 +583,104 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                          this_qkv, nullptr, nullptr)) return false;
                 return true;
             }
+            const int rk2 = neq2 / nek2;
+            const size_t k_head_b = ggml_row_size(ggml_type(int_type_k_in), Dk);
+            const size_t v_head_b = ggml_row_size(ggml_type(int_type_v   ), Dv);
+            const bool same_kv = (k == v);
+
+            // Fast path A: MTP TG (2 <= neq1 < nth) -> Split-K across ALL nth cores over (iq, ik2, chunk_256)
+            // Eliminates 2-4x core starvation and 2.26 MB/thread L3 spill on Qwen4 QSA at 6K-32K context.
+            if (neq1 >= 2 && neq1 < nth && neq2 % nek2 == 0) {
+                constexpr int kChunk = 256;
+                const int n_chunks = (nkv + kChunk - 1) / kChunk;
+                const int n_units  = neq1 * nek2 * n_chunks;
+                const size_t part_floats = (size_t)(Dv + 2) * (size_t)rk2;
+                const size_t part_bytes  = (size_t)n_units * part_floats * sizeof(float);
+                if (part_bytes <= work_size * (size_t)nth) {
+                    thread_local iqk_fa_sparse_scratch sc;
+                    sc.ensure(k_head_b, v_head_b, rk2, Dk, Dv);
+                    if ((int)sc.cells[0].size() < kChunk) sc.cells[0].resize(kChunk);
+
+                    float * part_base = (float *)work_buffer_in;
+                    bool ok = true;
+                    for (int u = ith; u < n_units; u += nth) {
+                        const int ic  = u % n_chunks;
+                        const int tmp = u / n_chunks;
+                        const int ik2 = tmp % nek2;
+                        const int iq  = tmp / nek2;
+
+                        float * P  = part_base + (size_t)u * part_floats;
+                        float * PM = P + (size_t)rk2 * Dv;
+                        float * PS = PM + rk2;
+                        for (int j = 0; j < rk2; ++j) { PM[j] = -INFINITY; PS[j] = 0.0f; }
+
+                        const int * idx = (const int *)((const char *)indexer->data + iq * indexer->nb[1]);
+                        const ggml_fp16_t * M = mask ? (const ggml_fp16_t *)((const char *)mask + iq * (size_t)stride_m) : nullptr;
+                        const int j0 = ic * kChunk;
+                        const int j1 = std::min(j0 + kChunk, nkv);
+                        int cnt = 0;
+                        int32_t * cb = sc.cells[0].data();
+                        for (int j = j0; j < j1; ++j) {
+                            const int cid = idx[j];
+                            if (cid >= 0 && (!M || M[cid] == h_zero)) {
+                                cb[cnt++] = cid;
+                            }
+                        }
+                        if (cnt == 0) continue;
+
+                        const float * this_q = (const float *)((const char *)q + iq * stride_q + ik2 * rk2 * nbq2);
+                        const char  * k_head = (const char *)k + ik2 * nbk2;
+                        const char  * v_head = (const char *)v + ik2 * nbv2;
+                        if (!iqk_fa_run_head_cells(int_type_k_in, int_type_v, Dk, Dv,
+                                rk2, (int)nbq2, this_q,
+                                k_head, stride_k, k_head_b,
+                                v_head, stride_v, v_head_b, same_kv,
+                                cb, cnt, scale, softcap, P, PM, PS, sc)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+
+                    barrier(barrier_data);
+                    if (!ok) return false;
+
+                    for (int row = ith; row < neq1 * neq2; row += nth) {
+                        const int iq  = row / neq2;
+                        const int iq2 = row - iq * neq2;
+                        const int ik2 = iq2 / rk2;
+                        const int il  = iq2 - ik2 * rk2;
+                        float * Racc = (float *)((char *)qkv + ((size_t)iq2 + (size_t)iq * ne1) * nb1);
+                        float M = -INFINITY, S = 0.0f;
+                        const int u_base = (iq * nek2 + ik2) * n_chunks;
+                        for (int ic = 0; ic < n_chunks; ++ic) {
+                            const float * P  = part_base + (size_t)(u_base + ic) * part_floats;
+                            const float * PM = P + (size_t)rk2 * Dv;
+                            const float * PS = PM + rk2;
+                            accumulate_qkv(Dv, M, S, PM[il], PS[il], Racc, P + (size_t)il * Dv);
+                        }
+                        if (M == -INFINITY) {
+                            std::memset(Racc, 0, (size_t)Dv * sizeof(float));
+                            continue;
+                        }
+                        if (sinks) {
+                            const float s = ((const float *)sinks)[iq2];
+                            if (s > M) {
+                                const float c = expf(M - s);
+                                for (int d = 0; d < Dv; ++d) Racc[d] *= c;
+                                S = S * c + 1.0f;
+                            } else {
+                                S += expf(s - M);
+                            }
+                        }
+                        const float norm = (S > 0.0f) ? (1.0f / S) : 0.0f;
+                        for (int d = 0; d < Dv; ++d) Racc[d] *= norm;
+                    }
+                    return true;
+                }
+            }
+
+            // Fast path B: Long-context prefill (neq1 >= nth) -> 4-token Intersection Batching + L2-tiled gather
+            // Batches G=4 consecutive tokens' shared KV cells into one nq=4*rk2=32 FA pass (3-4x less KV DRAM & dequant).
             int npt = (neq1 + nth - 1)/nth;
             int ith_mid = nth;
             int neq1_this_thread = npt;
@@ -450,54 +693,151 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     first = ith_mid*npt + (ith - ith_mid)*neq1_this_thread;
                 }
             }
-            auto work_k = (char *)work_buffer_in + ith*work_size;
-            auto work_v = work_k + row_size_k*indexer->ne[0];
-            auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
-            thread_local std::vector<int> last_idx;
-            if (int(last_idx.size()) < nkv) last_idx.resize(nkv);
-            for (int j = 0; j < nkv; ++j) last_idx[j] = -2;
-            for (int iq = first; iq < first + neq1_this_thread; ++iq) {
-                auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
-                auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
-                int non = 0;
-                for (int j = 0; j < nkv; ++j) {
-                    if (idx[j] >= 0 && (!M || M[idx[j]] == h_zero)) {
-                        work_m[non] = h_zero;
-                        if (idx[j] != last_idx[non]) {
-                            std::memcpy(work_k + row_size_k*non, ((const char *)k + idx[j]*stride_k), row_size_k);
-                            if (k != v) {
-                                std::memcpy(work_v + row_size_v*non, ((const char *)v + idx[j]*stride_v), row_size_v);
-                            }
-                            last_idx[non] = idx[j];
-                        }
-                        ++non;
-                    }
-                }
-                if (non == 0) continue;
-                int this_nkv = 32*((non + 31)/32);
-                if (this_nkv > non) {
-                    for (int j = non; j < nkv; ++j) {
-                        work_m[j] = h_inf;
-                        if (last_idx[j] != -1) {
-                            last_idx[j] = -1;
-                            std::memset(work_k + row_size_k*j, 0, row_size_k);
-                            if (k != v) {
-                                std::memset(work_v + row_size_v*j, 0, row_size_v);
-                            }
+
+            thread_local iqk_fa_sparse_scratch sc;
+            sc.ensure(k_head_b, v_head_b, 4 * rk2, Dk, Dv);
+            for (int t = 0; t < 4; ++t) {
+                if ((int)sc.cells[t].size() < nkv) sc.cells[t].resize(nkv);
+                if ((int)sc.diff[t].size()  < nkv) sc.diff[t].resize(nkv);
+            }
+            if ((int)sc.common.size() < nkv) sc.common.resize(nkv);
+
+            const size_t nb1_f = nb1 / sizeof(float);
+            const int end_iq = first + neq1_this_thread;
+            for (int iq0 = first; iq0 < end_iq; ) {
+                const int G = std::min(4, end_iq - iq0);
+                int lens[4] = {0, 0, 0, 0};
+                bool all_sorted = (G >= 2);
+                for (int t = 0; t < G; ++t) {
+                    const int iq = iq0 + t;
+                    const int * idx = (const int *)((const char *)indexer->data + iq * indexer->nb[1]);
+                    const ggml_fp16_t * M = mask ? (const ggml_fp16_t *)((const char *)mask + iq * (size_t)stride_m) : nullptr;
+                    int32_t * out_c = sc.cells[t].data();
+                    int cnt = 0;
+                    int32_t prev = -1;
+                    for (int j = 0; j < nkv; ++j) {
+                        const int32_t cid = idx[j];
+                        if (cid >= 0 && (!M || M[cid] == h_zero)) {
+                            if (cid <= prev) all_sorted = false;
+                            prev = cid;
+                            out_c[cnt++] = cid;
                         }
                     }
+                    lens[t] = cnt;
+                    if (cnt == 0) all_sorted = false;
                 }
-                auto this_q = (const char *)q + iq*stride_q;
-                auto this_qkv = qkv + iq*ne1*nb1/sizeof(float);
-                for (int ik2 = 0; ik2 < nek2; ++ik2) {
-                    if (!iqk_flash_attn_impl(int_type_k_in, int_type_v,
-                                Dk, Dv, neq2/nek2, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
-                                (const float *)(this_q + ik2*(neq2/nek2)*nbq2),
-                                work_k + ik2*row_size_k/nek2,
-                                k == v ? work_k + ik2*row_size_k/nek2 : work_v + ik2*row_size_v/nek2,
-                                work_m, (const float *)sinks, 1, scale, softcap,
-                                this_qkv + ik2*(neq2/nek2)*nb1/sizeof(float), nullptr, nullptr)) return false;
+
+                // Exact sorted intersection of G lists + per-token exact remainders
+                int n_common = 0;
+                int diff_len[4] = {0, 0, 0, 0};
+                if (all_sorted) {
+                    int pos[4] = {0, 0, 0, 0};
+                    int32_t * com = sc.common.data();
+                    while (true) {
+                        bool done = false;
+                        int32_t mx = -1;
+                        for (int t = 0; t < G; ++t) {
+                            if (pos[t] >= lens[t]) { done = true; break; }
+                            if (sc.cells[t][pos[t]] > mx) mx = sc.cells[t][pos[t]];
+                        }
+                        if (done) break;
+                        bool match = true;
+                        for (int t = 0; t < G; ++t) {
+                            const int32_t * ct = sc.cells[t].data();
+                            int32_t * dt = sc.diff[t].data();
+                            while (pos[t] < lens[t] && ct[pos[t]] < mx) {
+                                dt[diff_len[t]++] = ct[pos[t]++];
+                            }
+                            if (pos[t] >= lens[t] || ct[pos[t]] != mx) match = false;
+                        }
+                        if (match) {
+                            com[n_common++] = mx;
+                            for (int t = 0; t < G; ++t) ++pos[t];
+                        }
+                    }
+                    for (int t = 0; t < G; ++t) {
+                        const int32_t * ct = sc.cells[t].data();
+                        int32_t * dt = sc.diff[t].data();
+                        while (pos[t] < lens[t]) dt[diff_len[t]++] = ct[pos[t]++];
+                    }
                 }
+
+                if (n_common >= 64) {
+                    const int nq_all = G * rk2;
+                    float * R_all = sc.acc.data();
+                    float * M_all = R_all + (size_t)nq_all * Dv;
+                    float * S_all = M_all + nq_all;
+                    const int q_stride_b = Dk * (int)sizeof(float);
+
+                    for (int ik2 = 0; ik2 < nek2; ++ik2) {
+                        for (int j = 0; j < nq_all; ++j) { M_all[j] = -INFINITY; S_all[j] = 0.0f; }
+                        // Pack G * rk2 Q rows contiguously into L1D (~32 KB)
+                        float * qb = sc.q_batch.data();
+                        for (int t = 0; t < G; ++t) {
+                            const char * qt = (const char *)q + (iq0 + t) * stride_q + ik2 * rk2 * nbq2;
+                            for (int h = 0; h < rk2; ++h) {
+                                std::memcpy(qb + (size_t)(t * rk2 + h) * Dk, qt + h * nbq2, (size_t)Dk * sizeof(float));
+                            }
+                        }
+                        const char * k_head = (const char *)k + ik2 * nbk2;
+                        const char * v_head = (const char *)v + ik2 * nbv2;
+                        // Shared pass: all G tokens attend to n_common cells in one nq=G*rk2 call!
+                        if (!iqk_fa_run_head_cells(int_type_k_in, int_type_v, Dk, Dv,
+                                nq_all, q_stride_b, qb,
+                                k_head, stride_k, k_head_b,
+                                v_head, stride_v, v_head_b, same_kv,
+                                sc.common.data(), n_common, scale, softcap,
+                                R_all, M_all, S_all, sc)) {
+                            return false;
+                        }
+                        // Private remainder pass per token
+                        const float * sinks_h = sinks ? ((const float *)sinks + ik2 * rk2) : nullptr;
+                        for (int t = 0; t < G; ++t) {
+                            float * Rt = R_all + (size_t)(t * rk2) * Dv;
+                            float * Mt = M_all + t * rk2;
+                            float * St = S_all + t * rk2;
+                            if (diff_len[t] > 0) {
+                                if (!iqk_fa_run_head_cells(int_type_k_in, int_type_v, Dk, Dv,
+                                        rk2, q_stride_b, qb + (size_t)(t * rk2) * Dk,
+                                        k_head, stride_k, k_head_b,
+                                        v_head, stride_v, v_head_b, same_kv,
+                                        sc.diff[t].data(), diff_len[t], scale, softcap,
+                                        Rt, Mt, St, sc)) {
+                                    return false;
+                                }
+                            }
+                            float * qkv_t = qkv + ((size_t)(iq0 + t) * ne1 + (size_t)(ik2 * rk2)) * nb1_f;
+                            iqk_fa_finalize_head(Dv, rk2, Rt, Mt, St, sinks_h, qkv_t, nb1_f);
+                        }
+                    }
+                } else {
+                    // Low-overlap fallback: L2-tiled per-token runner
+                    float * R_tok = sc.acc.data();
+                    float * M_tok = R_tok + (size_t)rk2 * Dv;
+                    float * S_tok = M_tok + rk2;
+                    for (int t = 0; t < G; ++t) {
+                        if (lens[t] == 0) continue;
+                        const int iq = iq0 + t;
+                        const char * this_q = (const char *)q + iq * stride_q;
+                        for (int ik2 = 0; ik2 < nek2; ++ik2) {
+                            for (int j = 0; j < rk2; ++j) { M_tok[j] = -INFINITY; S_tok[j] = 0.0f; }
+                            const char * k_head = (const char *)k + ik2 * nbk2;
+                            const char * v_head = (const char *)v + ik2 * nbv2;
+                            if (!iqk_fa_run_head_cells(int_type_k_in, int_type_v, Dk, Dv,
+                                    rk2, (int)nbq2, (const float *)(this_q + ik2 * rk2 * nbq2),
+                                    k_head, stride_k, k_head_b,
+                                    v_head, stride_v, v_head_b, same_kv,
+                                    sc.cells[t].data(), lens[t], scale, softcap,
+                                    R_tok, M_tok, S_tok, sc)) {
+                                return false;
+                            }
+                            const float * sinks_h = sinks ? ((const float *)sinks + ik2 * rk2) : nullptr;
+                            float * qkv_t = qkv + ((size_t)iq * ne1 + (size_t)(ik2 * rk2)) * nb1_f;
+                            iqk_fa_finalize_head(Dv, rk2, R_tok, M_tok, S_tok, sinks_h, qkv_t, nb1_f);
+                        }
+                    }
+                }
+                iq0 += G;
             }
             return true;
         }

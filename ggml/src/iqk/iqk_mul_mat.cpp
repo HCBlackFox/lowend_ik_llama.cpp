@@ -3960,14 +3960,35 @@ int iqk_indexer_n_kv(const struct ggml_tensor * dst) {
     auto c = dst->src[4];
     return m->type != GGML_TYPE_I32 ? m->ne[0] : c ? c->ne[0] : dst->src[0]->ne[1];
 }
+static inline ggml_type iqk_idx_choose_k_type(const struct ggml_tensor * k, const struct ggml_tensor * q, int nth, int & num_k_rows) {
+    auto k_type = k->type;
+    num_k_rows = 1;
+    if (q->ne[2] >= nth) {
+        const int eff_ny = (k_type == GGML_TYPE_Q8_0 && q->ne[2] >= 4 * nth)
+            ? std::min<int>(64, (int)(q->ne[1] * (q->ne[2] / nth)))
+            : (int)q->ne[1];
+        auto requant_type = MulMat::is_dequant_better(k_type, eff_ny);
+        if (requant_type != k_type) {
+            int nr = MulMat::num_rows(requant_type);
+            if (k->ne[1] % nr == 0 && k_indexer_chunks % nr == 0) {
+                k_type = requant_type;
+                num_k_rows = nr;
+            }
+        }
+    }
+    return k_type;
+}
+
 size_t iqk_idx_topk_work_wbs_per_thread(const struct ggml_tensor * dst, int nth) {
     auto k = dst->src[0];
     auto q = dst->src[1];
     auto c = dst->src[4];
     auto n_kv = iqk_indexer_n_kv(dst);
     if (q->ne[2] >= nth) {
+        int num_k_rows = 1;
+        auto k_type = iqk_idx_choose_k_type(k, q, nth, num_k_rows);
         size_t size = 0;
-        auto tt = ggml_internal_get_type_traits(k->type);
+        auto tt = ggml_internal_get_type_traits(k_type);
         if (tt.is_quantized && tt.vec_dot_type != q->type) {
             auto row_size_q = ggml_row_size(tt.vec_dot_type, q->ne[0]);
             size = row_size_q * q->ne[1];
@@ -4250,12 +4271,10 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
     auto q = dst->src[1];
     if (q->ne[2] >= nthread) {
         size_t common_size = 0;
-        auto requant_type = MulMat::is_dequant_better(k->type, q->ne[1]);
+        int num_k_rows = 1;
+        auto requant_type = iqk_idx_choose_k_type(k, q, nthread, num_k_rows);
         if (requant_type != k->type) {
-            int nr = MulMat::num_rows(requant_type);
-            if (k->ne[1] % nr == 0 && k->ne[1] % k_indexer_chunks == 0 && k_indexer_chunks % nr == 0) {
-                common_size = ggml_row_size(requant_type, k->ne[0]) * k->ne[1];
-            }
+            common_size = ggml_row_size(requant_type, k->ne[0]) * k->ne[1];
         }
         return common_size + iqk_idx_topk_work_wbs_per_thread(dst, nthread) * nthread;
     }
@@ -4271,16 +4290,21 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
     }
 #endif
     auto n_kv = iqk_indexer_n_kv(dst);
-    size += n_kv * q->ne[1] * sizeof(float);
-    size += n_kv * sizeof(float);
-    size += n_kv * sizeof(int32_t);
-    size += (size_t(2)*n_kv + k_n_bucket)*sizeof(int);
+    size_t serial_size = size;
+    serial_size += n_kv * q->ne[1] * sizeof(float);
+    serial_size += n_kv * sizeof(float);
+    serial_size += n_kv * sizeof(int32_t);
+    serial_size += (size_t(2)*n_kv + k_n_bucket)*sizeof(int);
     if (dst->op_params[2] != 0) {
         const int n_b = n_kv/(int) dst->op_params[1];
-        size += n_b * sizeof(float);
-        size += ((n_b + 31)/32) * sizeof(uint32_t);
+        serial_size += n_b * sizeof(float);
+        serial_size += ((n_b + 31)/32) * sizeof(uint32_t);
     }
-    return size;
+    // Batched multi-token TG (2 <= q->ne[2] < nthread): single pass over K for all q->ne[2] tokens
+    size_t batch_size = size;
+    batch_size += (size_t)k->ne[1] * (size_t)q->ne[1] * (size_t)q->ne[2] * sizeof(float);
+    batch_size += (size_t)k->ne[1] * (size_t)q->ne[2] * sizeof(float);
+    return std::max(serial_size, batch_size);
 }
 
 bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth) {
@@ -4332,22 +4356,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     auto work_all = (char *)work_buffer;
     ggml_from_float_t from_float = nullptr;
 
-    auto k_type = k->type;
     int num_k_rows = 1;
-    if (q->ne[2] >= nth) {
-        auto requant_type = MulMat::is_dequant_better(k_type, q->ne[1]);
-        if (requant_type != k_type) {
-            int nr = MulMat::num_rows(requant_type);
-            if (k->ne[1] % nr == 0 && k->ne[1] % k_indexer_chunks == 0 && k_indexer_chunks % nr == 0) {
-                k_type = requant_type;
-                num_k_rows = nr;
-            }
-            //else if (ith == 0) {
-            //    printf("Not repacking K from %s to %s because %d, %d, %d\n", ggml_type_name(k->type), ggml_type_name(requant_type),
-            //            k->ne[1] % nr == 0, k->ne[1] % k_indexer_chunks == 0, k_indexer_chunks % nr == 0);
-            //}
-        }
-    }
+    auto k_type = iqk_idx_choose_k_type(k, q, nth, num_k_rows);
 
     auto tt = ggml_internal_get_type_traits(k_type);
 
@@ -4395,6 +4405,162 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         }
         k_nb1 = row_size;
         barrier(barrier_data);
+    }
+
+    // Batched PP fast path: when K was repacked (e.g. Q8_0 -> Q8_0_R8), process G=4 query tokens
+    // simultaneously (G*q->ne[1]=16 columns -> L1D-cached AVX2 16-col kernel + 4x fewer K-cache reads + bmask skip).
+    if (q->ne[2] >= nth && k_type != k->type && from_float && !select_groups && c && (q->ne[1] * 4 <= 32)) {
+        constexpr int kG = 4;
+        const int n_h = (int)q->ne[1];
+        const int n_k = (int)k->ne[1];
+        thread_local std::vector<char>    tl_q;
+        thread_local std::vector<float>   tl_kq;
+        thread_local std::vector<float>   tl_score;
+        thread_local std::vector<int32_t> tl_aux;
+        thread_local std::vector<int32_t> tl_sorted;
+        const size_t need_q = (size_t)kG * (size_t)n_h * row_size_q;
+        if (tl_q.size()      < need_q)                         tl_q.resize(need_q);
+        if (tl_kq.size()     < (size_t)k_indexer_chunks * kG * n_h) tl_kq.resize((size_t)k_indexer_chunks * kG * n_h);
+        if (tl_score.size()  < (size_t)kG * (size_t)n_k)       tl_score.resize((size_t)kG * (size_t)n_k);
+        if (tl_aux.size()    < (size_t)n_kv)                   tl_aux.resize((size_t)n_kv);
+        if (tl_sorted.size() < (size_t)n_kv)                   tl_sorted.resize((size_t)n_kv);
+
+        MulMat mm_b;
+        if (MulMat::prepare(int(k_type), int(q_type), k->ne[0], mm_b, kG * n_h)) {
+            const int n_step = (n_k + k_indexer_chunks - 1) / k_indexer_chunks;
+            for (int iq0 = kG * ith; iq0 < q->ne[2]; iq0 += kG * nth) {
+                const int G = std::min<int>(kG, (int)q->ne[2] - iq0);
+                const uint32_t * bmask_g[kG];
+                const float    * w_g[kG];
+                bool all_bmask = (bm != nullptr);
+                for (int t = 0; t < G; ++t) {
+                    const int iq = iq0 + t;
+                    bmask_g[t] = bm ? (const uint32_t *)((const char *)bm->data + iq * bm->nb[1]) : nullptr;
+                    w_g[t]     = (const float *)((const char *)w->data + w->nb[1] * iq);
+                    const char * this_q = (const char *)q->data + iq * q->nb[2];
+                    char * dst_q = tl_q.data() + (size_t)t * n_h * row_size_q;
+                    for (int ih = 0; ih < n_h; ++ih) {
+                        from_float((const float *)(this_q + ih * q->nb[1]), dst_q + ih * row_size_q, q->ne[0]);
+                    }
+                }
+                for (int i_step = 0; i_step < n_step; ++i_step) {
+                    const int ik = i_step * k_indexer_chunks;
+                    const int nk = std::min(k_indexer_chunks, n_k - ik);
+                    if (all_bmask && nk == 64) {
+                        uint32_t any_vis = 0;
+                        const int bw = ik >> 5;
+                        for (int t = 0; t < G; ++t) any_vis |= (bmask_g[t][bw] | bmask_g[t][bw + 1]);
+                        if (any_vis == 0) {
+                            for (int t = 0; t < G; ++t) {
+                                std::memset(tl_score.data() + (size_t)t * n_k + ik, 0, (size_t)nk * sizeof(float));
+                            }
+                            continue;
+                        }
+                    }
+                    DataInfo info{tl_kq.data(), tl_q.data(), (size_t)nk, (size_t)row_size_q, 0, 1, nullptr, 0};
+                    mm_b.mul_mat_NxM(k->ne[0], (const char *)k_data + (size_t)ik * k_nb1, k_nb1, info, nk, G * n_h);
+                    for (int t = 0; t < G; ++t) {
+                        float * sc_t = tl_score.data() + (size_t)t * n_k + ik;
+                        const float * kq_t = tl_kq.data() + (size_t)t * n_h * nk;
+                        const float * wt = w_g[t];
+#ifdef __AVX2__
+                        if constexpr (k_indexer_chunks == 64) {
+                            if (nk == 64) {
+                                __m256 acc[8];
+                                for (int j = 0; j < 8; ++j) acc[j] = _mm256_setzero_ps();
+                                const __m256 vzero = _mm256_setzero_ps();
+                                for (int i = 0; i < n_h; ++i) {
+                                    const __m256 wi = _mm256_set1_ps(wt[i]);
+                                    for (int j = 0; j < 8; ++j) {
+                                        acc[j] = _mm256_fmadd_ps(wi, _mm256_max_ps(vzero, _mm256_loadu_ps(kq_t + 8 * j)), acc[j]);
+                                    }
+                                    kq_t += 64;
+                                }
+                                for (int j = 0; j < 8; ++j) _mm256_storeu_ps(sc_t + 8 * j, acc[j]);
+                                continue;
+                            }
+                        }
+#endif
+                        for (int j = 0; j < nk; ++j) sc_t[j] = 0.0f;
+                        for (int i = 0; i < n_h; ++i) {
+                            const float wi = wt[i];
+                            for (int j = 0; j < nk; ++j) {
+                                const float relu = kq_t[j] > 0.0f ? kq_t[j] : 0.0f;
+                                sc_t[j] += wi * relu;
+                            }
+                            kq_t += nk;
+                        }
+                    }
+                }
+                // Run exact top-K per token t in [0, G)
+                for (int t = 0; t < G; ++t) {
+                    const int iq = iq0 + t;
+                    float * score = tl_score.data() + (size_t)t * n_k;
+                    const uint32_t * bmask = bmask_g[t];
+                    int32_t * sorted = tl_sorted.data();
+                    if (bmask && n_k > n_top_k / group_size) {
+                        for (int j = 0; j < n_k; ++j) {
+                            if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+                            sorted[j] = j;
+                        }
+                        const int nneed = n_top_k / group_size;
+                        std::nth_element(sorted, sorted + nneed, sorted + n_k,
+                            [score](int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        auto result = (int *)((char *)dst->data + dst->nb[1] * iq);
+                        for (int j = 0; j < nneed; ++j) {
+                            for (int kk = 0; kk < group_size; ++kk) result[group_size * j + kk] = sorted[j] * group_size + kk;
+                        }
+                        const uint32_t * extra = bmask + (n_k + 31) / 32;
+                        for (int kk = 0; kk < group_size - 1; ++kk) result[group_size * nneed + kk] = (int)extra[kk];
+                        continue;
+                    }
+                    for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+                    if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+                        auto row = (const uint16_t *)((const char *)m->data + iq * m->nb[1]);
+                        auto frow = (const ggml_half *)row;
+                        int last_visible = -1;
+                        int first_visible = 0;
+                        for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
+                        if (first_visible < n_kv) {
+                            for (int j = first_visible + group_size - 1; j < n_kv; j += group_size) {
+                                if (row[j] == 0) last_visible = j;
+                            }
+                            const int nhave = (last_visible + 1 - first_visible) / group_size;
+                            const int nneed = n_top_k / group_size;
+                            if (nhave <= nneed) {
+                                for (int j = 0; j < n_top_k; ++j) sorted[j] = std::min<int>(first_visible + j, n_kv - 1);
+                            } else {
+                                int32_t * aux = tl_aux.data();
+                                first_visible /= group_size;
+                                for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
+                                std::nth_element(aux, aux + nneed, aux + nhave,
+                                    [score](int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                                for (int j = 0; j < nneed; ++j) {
+                                    for (int kk = 0; kk < group_size; ++kk) sorted[group_size * j + kk] = group_size * aux[j] + kk;
+                                }
+                                int nextra = 0;
+                                auto extra_sorted = sorted + group_size * nneed;
+                                for (int j = (first_visible + nhave) * group_size; j < n_kv && nextra < group_size - 1; ++j) {
+                                    if (frow[j] == h_boost) extra_sorted[nextra++] = j;
+                                }
+                                int last_kv = n_kv - 1;
+                                for (; nextra < group_size - 1; ++nextra) extra_sorted[nextra] = last_kv--;
+                            }
+                        }
+                    } else {
+                        float * score_c = (float *)tl_aux.data();
+                        iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
+                        auto idx = (const int32_t *)c->data;
+                        for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                        std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv,
+                            [score_c](int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
+                    }
+                    std::memcpy((char *)dst->data + dst->nb[1] * iq, sorted, n_top_k * sizeof(int32_t));
+                }
+            }
+            return true;
+        }
     }
 
     auto work = work_all + ith*work_size;
@@ -4666,6 +4832,127 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
         barrier(barrier_data);
     }
+    // Batched multi-token TG fast path (2 <= q->ne[2] < nth, !select_groups):
+    // Reads K-cache ONCE for all q->ne[2] tokens (instead of 2..5x), uses 1 barrier instead of 2*q->ne[2],
+    // and runs per-token nth_element top-K in parallel across threads.
+    if (q->ne[2] >= 2 && !select_groups && from_float && c) {
+        const int n_q = (int)q->ne[2];
+        const int n_h = (int)q->ne[1];
+        const int n_k = (int)k->ne[1];
+        auto kq_all    = (float *)((char *)work_buffer + quantize_size * n_q);
+        auto score_all = kq_all + (size_t)n_k * n_h * n_q;
+        if (n_this_thread > 0) {
+            float * kq_th = kq_all + (size_t)first * n_h * n_q;
+            DataInfo info{kq_th, q_data, (size_t)n_this_thread, (size_t)row_size_q, 0, 1, nullptr, 0};
+            mm.mul_mat_NxM(k->ne[0], (const char *)k->data + (size_t)first * k->nb[1], k->nb[1], info, n_this_thread, n_h * n_q);
+            for (int iq = 0; iq < n_q; ++iq) {
+                float * sc_th = score_all + (size_t)iq * n_k + first;
+                const float * this_w = (const float *)((const char *)w->data + w->nb[1] * iq);
+                const float * kq_i   = kq_th + (size_t)iq * n_h * n_this_thread;
+                for (int j = 0; j < n_this_thread; ++j) sc_th[j] = 0.0f;
+                for (int i = 0; i < n_h; ++i) {
+                    const float wi = this_w[i];
+#ifdef __AVX2__
+                    const __m256 vwi = _mm256_set1_ps(wi);
+                    const __m256 vz  = _mm256_setzero_ps();
+                    int j = 0;
+                    for (; j + 8 <= n_this_thread; j += 8) {
+                        __m256 s = _mm256_loadu_ps(sc_th + j);
+                        __m256 r = _mm256_max_ps(vz, _mm256_loadu_ps(kq_i + j));
+                        _mm256_storeu_ps(sc_th + j, _mm256_fmadd_ps(vwi, r, s));
+                    }
+                    for (; j < n_this_thread; ++j) {
+                        const float relu = kq_i[j] > 0.0f ? kq_i[j] : 0.0f;
+                        sc_th[j] += wi * relu;
+                    }
+#else
+                    for (int j = 0; j < n_this_thread; ++j) {
+                        const float relu = kq_i[j] > 0.0f ? kq_i[j] : 0.0f;
+                        sc_th[j] += wi * relu;
+                    }
+#endif
+                    kq_i += n_this_thread;
+                }
+            }
+        }
+        barrier(barrier_data);
+
+        thread_local std::vector<int32_t> tl_aux;
+        thread_local std::vector<int32_t> tl_sorted;
+        thread_local std::vector<float>   tl_score_c;
+        for (int iq = ith; iq < n_q; iq += nth) {
+            float * score = score_all + (size_t)iq * n_k;
+            const uint32_t * bmask = bm ? (const uint32_t *)((const char *)bm->data + iq * bm->nb[1]) : nullptr;
+            if (bmask && n_k > n_top_k / group_size) {
+                if ((int)tl_aux.size() < n_k) tl_aux.resize(n_k);
+                int32_t * aux = tl_aux.data();
+                for (int j = 0; j < n_k; ++j) {
+                    if ((bmask[j >> 5] & (1u << (j & 31))) == 0) score[j] = -INFINITY;
+                    aux[j] = j;
+                }
+                const int nneed = n_top_k / group_size;
+                std::nth_element(aux, aux + nneed, aux + n_k,
+                    [score](int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                auto result = (int *)((char *)dst->data + dst->nb[1] * iq);
+                for (int j = 0; j < nneed; ++j) {
+                    for (int kk = 0; kk < group_size; ++kk) result[group_size * j + kk] = aux[j] * group_size + kk;
+                }
+                const uint32_t * extra = bmask + (n_k + 31) / 32;
+                for (int kk = 0; kk < group_size - 1; ++kk) result[group_size * nneed + kk] = (int)extra[kk];
+                continue;
+            }
+            if ((int)tl_sorted.size() < n_kv) tl_sorted.resize(n_kv);
+            int32_t * sorted = tl_sorted.data();
+            if (m->type == GGML_TYPE_F16 && group_size > 1) {
+                const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+                auto row  = (const uint16_t *)((const char *)m->data + iq * m->nb[1]);
+                auto frow = (const ggml_half *)row;
+                int first_visible = 0;
+                for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
+                if (first_visible >= n_kv) {
+                    for (int j = 0; j < n_top_k; ++j) sorted[j] = j;
+                } else {
+                    int last_visible = -1;
+                    for (int j = first_visible + group_size - 1; j < n_kv; j += group_size) {
+                        if (row[j] == 0) last_visible = j;
+                    }
+                    const int nhave = (last_visible + 1 - first_visible) / group_size;
+                    const int nneed = n_top_k / group_size;
+                    if (nhave <= nneed) {
+                        for (int j = 0; j < n_top_k; ++j) sorted[j] = std::min<int>(n_kv - 1, first_visible + j);
+                    } else {
+                        first_visible /= group_size;
+                        if ((int)tl_aux.size() < nhave) tl_aux.resize(nhave);
+                        int32_t * aux = tl_aux.data();
+                        for (int j = 0; j < nhave; ++j) aux[j] = first_visible + j;
+                        std::nth_element(aux, aux + nneed, aux + nhave,
+                            [score](int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                        for (int j = 0; j < nneed; ++j) {
+                            for (int kk = 0; kk < group_size; ++kk) sorted[group_size * j + kk] = group_size * aux[j] + kk;
+                        }
+                        int nin = nneed * group_size;
+                        for (int j = (first_visible + nhave) * group_size; j < n_kv && nin < n_top_k; ++j) {
+                            if (frow[j] == h_boost) sorted[nin++] = j;
+                        }
+                        int last_kv = n_kv - 1;
+                        for (; nin < n_top_k; ++nin) sorted[nin] = last_kv--;
+                    }
+                }
+            } else {
+                if ((int)tl_score_c.size() < n_kv) tl_score_c.resize(n_kv);
+                float * score_c = tl_score_c.data();
+                iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
+                auto idx = (const int32_t *)c->data;
+                for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv,
+                    [score_c](int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
+            }
+            std::memcpy((char *)dst->data + dst->nb[1] * iq, sorted, n_top_k * sizeof(int32_t));
+        }
+        return true;
+    }
+
     auto kq = (float *)((char *)work_buffer + quantize_size*q->ne[2]);
     auto kq_th = kq + first*q->ne[1];
     auto score = kq + k->ne[1]*q->ne[1];
