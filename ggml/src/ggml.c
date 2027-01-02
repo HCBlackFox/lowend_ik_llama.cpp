@@ -3305,6 +3305,7 @@ struct ggml_compute_state_shared {
     const void * moe_late_down;
     int          moe_late_n;
     int          moe_late_prepared_node;
+    int          moe_exfold_applied_node;
     uint8_t      moe_late[512];
     int16_t      moe_late_exps[512];
     atomic_int   moe_late_next;
@@ -20197,6 +20198,68 @@ static void ggml_moe_early_load_layer(const struct ggml_compute_params * params,
     }
 }
 
+// Early ExFold/BASE + async early-load hook right after ffn_moe_weights_norm (SUM_ROWS+DIV or DIV),
+// so PrefetchVirtualMemory overlaps ffn_shexp while staying 0-ULP identical to late ExFold/BASE.
+static void ggml_exfold_early_load_after_div(const struct ggml_compute_params * params,
+                                             const struct ggml_cgraph * cgraph,
+                                             int div_idx,
+                                             const struct ggml_tensor * div_tensor) {
+    if (!ggml_exfold_is_enabled() || ggml_moe_early_load_mode() < 3) return;
+    if (!div_tensor || div_tensor->type != GGML_TYPE_F32) return;
+    if (div_tensor->ne[0] > 32 || div_tensor->ne[1] > 32 || div_tensor->ne[2] != 1 || div_tensor->ne[3] != 1) return;
+    if (!div_tensor->src[1] || div_tensor->src[1]->op != GGML_OP_SUM_ROWS) return;
+
+    struct ggml_tensor * moe_node = NULL;
+    const struct ggml_tensor * down_node = NULL;
+    struct ggml_tensor * weights_node = NULL;
+    int moe_idx = -1;
+    for (int look = 1; look <= 64 && div_idx + look < cgraph->n_nodes; ++look) {
+        struct ggml_tensor * nxt = cgraph->nodes[div_idx + look];
+        if (!nxt) continue;
+        if (!moe_node && nxt->op == GGML_OP_MOE_FUSED_UP_GATE &&
+            nxt->src[3] && nxt->src[3]->type == GGML_TYPE_I32 &&
+            nxt->src[3]->ne[0] == div_tensor->ne[0] && nxt->src[3]->ne[1] == div_tensor->ne[1]) {
+            moe_node = nxt;
+            moe_idx = div_idx + look;
+        } else if (moe_node && !down_node && nxt->op == GGML_OP_MUL_MAT_ID &&
+                   nxt->src[2] == moe_node->src[3]) {
+            down_node = nxt;
+        } else if (down_node && (nxt->op == GGML_OP_MUL_MULTI_ADD || nxt->op == GGML_OP_MUL) &&
+                   nxt->src[0] == down_node) {
+            weights_node = nxt->src[1];
+            break;
+        }
+    }
+    if (!moe_node || !down_node || !weights_node || weights_node->data != div_tensor->data || moe_idx < 0) return;
+
+    const struct ggml_tensor * cur_z = moe_node->src[2];
+    const struct ggml_tensor * cur_z_base = cur_z ? (cur_z->view_src ? cur_z->view_src : cur_z) : NULL;
+    if (!cur_z) return;
+    for (int k = div_idx + 1; k < moe_idx; ++k) {
+        const struct ggml_tensor * mid = cgraph->nodes[k];
+        if (mid && (mid == cur_z || mid == cur_z_base) &&
+            mid->op != GGML_OP_NONE && mid->op != GGML_OP_RESHAPE &&
+            mid->op != GGML_OP_VIEW && mid->op != GGML_OP_PERMUTE && mid->op != GGML_OP_TRANSPOSE) {
+            return;
+        }
+    }
+
+    ggml_barrier(params->shared);
+    if (params->ith == 0) {
+        struct ggml_tensor * ids = moe_node->src[3];
+        ggml_exfold_apply(moe_node->src[0], cur_z, ids, weights_node);
+        params->shared->moe_exfold_applied_node = moe_idx;
+        ggml_moe_early_load_prepare_t0(params->shared, moe_node->src[0], moe_node->src[1],
+                                       down_node->src[0], ids, moe_idx);
+        static int g_logged_early_exfold = 0;
+        if (!g_logged_early_exfold) {
+            g_logged_early_exfold = 1;
+            fprintf(stderr, "exfold: early-load overlap active before ffn_shexp (div=%d -> moe=%d, gap=%d nodes)\n",
+                    div_idx, moe_idx, moe_idx - div_idx);
+        }
+    }
+}
+
 static inline int ggml_moe_local_q_enabled(void) {
     static int g_val = -1;
     if (g_val < 0) {
@@ -30913,6 +30976,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
         case GGML_OP_DIV:
             {
                 ggml_compute_forward_div(params, tensor);
+                ggml_exfold_early_load_after_div(params, cgraph, i, tensor);
             } break;
         case GGML_OP_SQR:
             {
@@ -30950,6 +31014,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                     cgraph->nodes[i+1]->src[0] == tensor->src[0]) {
                     iqk_sumrows_div(cgraph->nodes[i+1], params->ith, params->nth);
                     ++i;
+                    ggml_exfold_early_load_after_div(params, cgraph, i, cgraph->nodes[i]);
                 } else {
                     ggml_compute_forward_sum_rows(params, tensor);
                 }
@@ -31033,7 +31098,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
-                if (ggml_exfold_is_enabled()) {
+                if (ggml_exfold_is_enabled() && params->shared->moe_exfold_applied_node != i) {
                     if (params->ith == 0) {
                         const struct ggml_tensor * ids = tensor->src[3];
                         const struct ggml_tensor * down_node = NULL;
@@ -33830,6 +33895,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     };
     if (state->ith == 0) {
         state->shared->moe_late_prepared_node = -1;
+        state->shared->moe_exfold_applied_node = -1;
     }
 
 #if GGML_USE_IQK_MULMAT
