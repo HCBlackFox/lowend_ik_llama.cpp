@@ -9,6 +9,7 @@
 //             excluded slots onto argmin_{t in B_dec} l_{s->t} in-place (zero extra expert weight loads!)
 
 #include "ggml-exfold.h"
+#include "ggml-moe-dio.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -193,6 +194,10 @@ struct ExfoldRuntime {
     int      base_pp_max_k    = 8;    // Maximum kept experts per token in adaptive PP mode
     int      base_pp_d        = 0;    // Optional batch-level unique expert pool cap for unprotected PP tokens (0 = off)
     int      base_pp_fold     = 0;    // 1 = fold BASE-PP dropped slots via ExFold s* table (when GGML_EXFOLD_PATH loaded)
+    float    base_miss_penalty = 0.0f; // Residency-aware TG tie-break penalty [0..0.99] for non-resident draft experts
+    float    base_miss_floor   = 0.0f; // Residency-aware TG energy share floor [0..0.50] to skip low-value missing draft experts
+    std::vector<float> base_energy_pp_layers; // Optional per-layer E_PP[L] schedule (>=1 or <=0 => exact layer)
+    std::vector<int>   base_pp_d_layers;      // Optional per-layer D_PP[L] pool cap schedule (0 => uncapped)
     bool     has_table   = false;
     bool     has_base_pred = false;
     int      base_n_layers = 0;
@@ -266,6 +271,38 @@ struct ExfoldRuntime {
         base_pp_max_k    = get_env_i("GGML_EXFOLD_BASE_PP_MAX_K", 8);
         base_pp_d        = get_env_i("GGML_EXFOLD_BASE_PP_D", 0);
         base_pp_fold     = get_env_i("GGML_EXFOLD_BASE_PP_FOLD", 0);
+        base_miss_penalty = get_env_f("GGML_EXFOLD_BASE_MISS_PENALTY", 0.0f);
+        base_miss_floor   = get_env_f("GGML_EXFOLD_BASE_MISS_FLOOR", 0.0f);
+        if (base_miss_penalty < 0.0f) base_miss_penalty = 0.0f;
+        if (base_miss_penalty > 0.99f) base_miss_penalty = 0.99f;
+        if (base_miss_floor < 0.0f) base_miss_floor = 0.0f;
+        if (base_miss_floor > 0.50f) base_miss_floor = 0.50f;
+
+        if (const char * ep_str = std::getenv("GGML_EXFOLD_BASE_ENERGY_PP_LAYERS")) {
+            const char * p = ep_str;
+            while (*p) {
+                while (*p == ' ' || *p == ',' || *p == ';') ++p;
+                if (!*p) break;
+                char * end = nullptr;
+                float v = std::strtof(p, &end);
+                if (end == p) break;
+                base_energy_pp_layers.push_back(v);
+                p = end;
+            }
+        }
+        if (const char * dp_str = std::getenv("GGML_EXFOLD_BASE_PP_D_LAYERS")) {
+            const char * p = dp_str;
+            while (*p) {
+                while (*p == ' ' || *p == ',' || *p == ';') ++p;
+                if (!*p) break;
+                char * end = nullptr;
+                long v = std::strtol(p, &end, 10);
+                if (end == p) break;
+                base_pp_d_layers.push_back((int)v);
+                p = end;
+            }
+        }
+
         max_loss_f   = get_env_f("GGML_EXFOLD_MAX_LOSS", 0.99f);
         if (max_loss_f < 0.0f) max_loss_f = 0.0f;
         if (max_loss_f > 1.0f) max_loss_f = 1.0f;
@@ -273,7 +310,7 @@ struct ExfoldRuntime {
 
         // Optional Full BASE linear energy predictor sidecar (GGML_EXFOLD_BASE_PATH)
         const char * base_path = std::getenv("GGML_EXFOLD_BASE_PATH");
-        if (base_path && base_path[0] != '\0' && (d_tg > 0 || base_energy_tg > 0.0f || base_energy_pp > 0.0f)) {
+        if (base_path && base_path[0] != '\0' && (d_tg > 0 || base_energy_tg > 0.0f || base_energy_pp > 0.0f || !base_energy_pp_layers.empty())) {
             FILE * bf = std::fopen(base_path, "rb");
             if (bf) {
                 BasePredFileHeader bh{};
@@ -308,11 +345,12 @@ struct ExfoldRuntime {
                         active = true;
                         fprintf(stderr,
                                 "exfold[BASE-Full]: loaded '%s' v%u (%d layers x %d experts x %d embd, rank=%d, cal_tokens=%llu, %.2f MiB) | "
-                                "D_TG=%d E_TG=%.3f(minM=%d) E_PP=%.3f(k=%d..%d,D_PP=%d,fold=%d,prot=%d) fill=%d thresh=%.2f exact_t0=%d tgL=[%d..%d] ppL=[%d..%d]\n",
+                                "D_TG=%d E_TG=%.3f(minM=%d,decay=%.2f,missP=%.2f,missF=%.2f) E_PP=%.3f(layers=%zu,k=%d..%d,D_PP=%d,fold=%d,prot=%d) fill=%d thresh=%.2f exact_t0=%d tgL=[%d..%d] ppL=[%d..%d]\n",
                                 base_path, bh.version, base_n_layers, base_n_expert, base_n_embd, base_rank,
                                 (unsigned long long)bh.n_tokens,
                                 (double)(n_a * sizeof(ggml_fp16_t) + n_b * sizeof(float)) / (1024.0 * 1024.0),
-                                d_tg, base_energy_tg, base_min_m_tg, base_energy_pp, base_pp_min_k, base_pp_max_k,
+                                d_tg, base_energy_tg, base_min_m_tg, base_decay, base_miss_penalty, base_miss_floor,
+                                base_energy_pp, base_energy_pp_layers.size(), base_pp_min_k, base_pp_max_k,
                                 base_pp_d, base_pp_fold, pp_protect,
                                 base_fill, base_fill_thresh, exact_t0, min_layer, max_layer, pp_min_layer, pp_max_layer);
                     } else {
@@ -728,19 +766,25 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
 
     const bool is_pp = (nt > 16);
     const int layer_id = parse_blk_layer_id(up_exps->name);
-    const int lmin = is_pp ? rt.pp_min_layer : rt.min_layer;
-    const int lmax = is_pp ? rt.pp_max_layer : rt.max_layer;
+    const bool has_pp_layer_vec = (is_pp && !rt.base_energy_pp_layers.empty());
+    const int lmin = is_pp ? (has_pp_layer_vec ? 0 : rt.pp_min_layer) : rt.min_layer;
+    const int lmax = is_pp ? (has_pp_layer_vec ? (rt.n_layers - 1) : rt.pp_max_layer) : rt.max_layer;
     if (layer_id < lmin || layer_id > lmax || layer_id >= rt.n_layers) return;
 
     const bool use_pp_mask = (is_pp && g_pp_mask_active && g_pp_mask_nt == nt);
 
     // ========================================================================
     // Adaptive Energy-Floor BASE-PP path: per-token predicted removal energy
+    //   + Per-layer adaptive E_PP[L] / D_PP[L] schedule (BASE v2)
     //   + Absolute Head/Tail/Control protection (arXiv:2610.22454)
     //   + Optional batch expert pool cap D_PP (protects RAM/NVMe on 16 GB)
     //   + Optional ExFold directed scalar folding on dropped slots
     // ========================================================================
-    if (is_pp && rt.has_base_pred && rt.base_energy_pp > 0.0f &&
+    const float e_thresh_pp = (has_pp_layer_vec && layer_id < (int)rt.base_energy_pp_layers.size())
+                              ? rt.base_energy_pp_layers[layer_id]
+                              : rt.base_energy_pp;
+    if (is_pp && has_pp_layer_vec && (e_thresh_pp <= 0.0f || e_thresh_pp >= 0.9999f)) return;
+    if (is_pp && rt.has_base_pred && e_thresh_pp > 0.0f && e_thresh_pp < 0.9999f &&
         cur_z && cur_z->type == GGML_TYPE_F32 && (int)cur_z->ne[0] == rt.base_n_embd &&
         layer_id < rt.base_n_layers && E == rt.base_n_expert) {
         const int d = rt.base_n_embd;
@@ -749,8 +793,9 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
         const int prot  = (rt.pp_protect > 0) ? rt.pp_protect : 0;
         const int min_k = std::max(1, std::min(K, rt.base_pp_min_k));
         const int max_k = std::max(min_k, std::min(K, rt.base_pp_max_k));
-        const float e_thresh = rt.base_energy_pp;
-        const int d_cap = (rt.base_pp_d > 0 && rt.base_pp_d < E) ? rt.base_pp_d : 0;
+        const float e_thresh = e_thresh_pp;
+        const int raw_d_cap = (layer_id < (int)rt.base_pp_d_layers.size()) ? rt.base_pp_d_layers[layer_id] : rt.base_pp_d;
+        const int d_cap = (raw_d_cap > 0 && raw_d_cap < E) ? raw_d_cap : 0;
         const bool do_fold = (rt.base_pp_fold > 0 && rt.has_table && layer_id < rt.n_layers && E == rt.n_expert);
         const ggml_fp16_t * s_mat = do_fold ? (rt.s_f16.data()    + (size_t)layer_id * (size_t)E * (size_t)E) : nullptr;
         const uint16_t    * l_mat = do_fold ? (rt.loss_u16.data() + (size_t)layer_id * (size_t)E * (size_t)E) : nullptr;
@@ -1159,13 +1204,49 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
             }
         }
 
+        // Optional residency-aware TG policy (BASE v2):
+        //   - Token 0's experts are already locked in in_pool[].
+        //   - When all candidates in active_list[] are resident, behavior is 0-ULP identical to standard BASE.
+        //   - When some draft-only candidates are not in the process working set:
+        //       * base_miss_penalty discounts their sort priority so resident experts win close ties.
+        //       * base_miss_floor skips low-contribution draft-only missing experts (< floor * total_energy).
+        uint8_t act_res[kMaxExperts];
+        bool any_missing = false;
+        if ((rt.base_miss_penalty > 0.0f || rt.base_miss_floor > 0.0f) && n_act > 0 && up_exps->data) {
+            const size_t up_bytes = (size_t)up_exps->ne[1] * up_exps->nb[1];
+            ggml_moe_probe_residency(up_exps->data, up_exps->nb[2], up_bytes, active_list, n_act, act_res);
+            for (int idx = 0; idx < n_act; ++idx) {
+                if (!act_res[idx]) { any_missing = true; break; }
+            }
+        }
+        uint8_t is_res_exp[kMaxExperts];
+        float   eff_score[kMaxExperts];
+        if (any_missing) {
+            const float miss_scale = 1.0f - rt.base_miss_penalty;
+            for (int idx = 0; idx < n_act; ++idx) {
+                const int e = active_list[idx];
+                is_res_exp[e] = act_res[idx];
+                eff_score[e]  = act_res[idx] ? score[e] : (score[e] * miss_scale);
+            }
+        }
+
         if (base_tg_adaptive) {
-            std::sort(active_list, active_list + n_act,
-                [&](int a, int b) { return score[a] > score[b]; });
+            if (any_missing) {
+                std::sort(active_list, active_list + n_act,
+                    [&](int a, int b) { return eff_score[a] > eff_score[b]; });
+            } else {
+                std::sort(active_list, active_list + n_act,
+                    [&](int a, int b) { return score[a] > score[b]; });
+            }
             const double target_energy = (double)rt.base_energy_tg * total_energy;
+            const double miss_min_e    = (double)rt.base_miss_floor * total_energy;
             for (int idx = 0; idx < n_act && n_pool < M_cap; ++idx) {
                 if (n_pool >= M_min && kept_energy >= target_energy) break;
                 int e = active_list[idx];
+                if (any_missing && !is_res_exp[e] && rt.base_miss_floor > 0.0f &&
+                    n_pool >= M_min && (double)score[e] < miss_min_e) {
+                    continue;
+                }
                 in_pool[e] = 1;
                 pool_list[n_pool++] = e;
                 kept_energy += (double)score[e];
@@ -1181,8 +1262,13 @@ void ggml_exfold_apply(const struct ggml_tensor * up_exps,
         } else {
             const int need = std::min(M_cap - n_pool, n_act);
             if (need > 0) {
-                std::partial_sort(active_list, active_list + need, active_list + n_act,
-                    [&](int a, int b) { return score[a] > score[b]; });
+                if (any_missing) {
+                    std::partial_sort(active_list, active_list + need, active_list + n_act,
+                        [&](int a, int b) { return eff_score[a] > eff_score[b]; });
+                } else {
+                    std::partial_sort(active_list, active_list + need, active_list + n_act,
+                        [&](int a, int b) { return score[a] > score[b]; });
+                }
                 for (int idx = 0; idx < need; ++idx) {
                     int e = active_list[idx];
                     in_pool[e] = 1;

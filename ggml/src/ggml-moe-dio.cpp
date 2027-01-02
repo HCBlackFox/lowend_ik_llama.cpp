@@ -1256,6 +1256,17 @@ int ggml_moe_early_load_mode(void) {
     return get_early_loader().mode;
 }
 
+void ggml_moe_probe_residency(
+        const void * base_ptr, size_t stride, size_t raw_len,
+        const int  * active_exps, int n_active,
+        uint8_t    * is_resident_out) {
+    if (!base_ptr || stride == 0 || raw_len == 0 || !active_exps || n_active <= 0 || !is_resident_out) {
+        if (is_resident_out && n_active > 0) std::memset(is_resident_out, 1, (size_t)n_active);
+        return;
+    }
+    os_probe_residency(base_ptr, stride, raw_len, active_exps, n_active, is_resident_out);
+}
+
 void ggml_moe_early_load(
         const void * up_data,   size_t up_bytes,   size_t up_stride,
         const void * gate_data, size_t gate_bytes, size_t gate_stride,

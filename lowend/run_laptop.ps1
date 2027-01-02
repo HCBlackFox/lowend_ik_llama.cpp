@@ -172,27 +172,45 @@ $ExFoldTable = Join-Path $LowendDir "calibration\qwen4_exfold.bin"
 if (-not (Test-Path $ExFoldTable)) { $ExFoldTable = Join-Path $RepoRoot "qwen4_exfold.bin" }
 $UseExFold = (($ExFold -or $Fast) -and -not $UseBase -and -not $Lossless -and (Test-Path $ExFoldTable))
 
+$UserBaseDecay = $env:GGML_EXFOLD_BASE_DECAY
+$UserBaseMissP = $env:GGML_EXFOLD_BASE_MISS_PENALTY
+$UserBaseMissF = $env:GGML_EXFOLD_BASE_MISS_FLOOR
+
 Remove-Item Env:GGML_EXFOLD_PATH, Env:GGML_EXFOLD_BASE, Env:GGML_EXFOLD_BASE_PATH, Env:GGML_EXFOLD_BASE_FILL,
     Env:GGML_EXFOLD_BASE_DECAY, Env:GGML_EXFOLD_BASE_FILL_THRESH, Env:GGML_EXFOLD_BASE_ENERGY_TG,
-    Env:GGML_EXFOLD_BASE_MIN_M, Env:GGML_EXFOLD_BASE_ENERGY_PP, Env:GGML_EXFOLD_BASE_PP_MIN_K,
-    Env:GGML_EXFOLD_BASE_PP_MAX_K, Env:GGML_EXFOLD_BASE_PP_D, Env:GGML_EXFOLD_BASE_PP_FOLD,
-    Env:GGML_EXFOLD_P_PP, Env:GGML_EXFOLD_P_TG, Env:GGML_EXFOLD_D_PP, Env:GGML_EXFOLD_D_TG,
-    Env:GGML_EXFOLD_PP_PROTECT, Env:GGML_EXFOLD_PP_HEAD, Env:GGML_EXFOLD_PP_TAIL, Env:GGML_EXFOLD_PP_CTRL,
-    Env:GGML_EXFOLD_PP_SEAM, Env:GGML_EXFOLD_MIN_LAYER, Env:GGML_EXFOLD_MAX_LAYER,
+    Env:GGML_EXFOLD_BASE_MIN_M, Env:GGML_EXFOLD_BASE_ENERGY_PP, Env:GGML_EXFOLD_BASE_ENERGY_PP_LAYERS,
+    Env:GGML_EXFOLD_BASE_PP_MIN_K, Env:GGML_EXFOLD_BASE_PP_MAX_K, Env:GGML_EXFOLD_BASE_PP_D,
+    Env:GGML_EXFOLD_BASE_PP_D_LAYERS, Env:GGML_EXFOLD_BASE_PP_FOLD, Env:GGML_EXFOLD_BASE_MISS_PENALTY,
+    Env:GGML_EXFOLD_BASE_MISS_FLOOR, Env:GGML_EXFOLD_P_PP, Env:GGML_EXFOLD_P_TG, Env:GGML_EXFOLD_D_PP,
+    Env:GGML_EXFOLD_D_TG, Env:GGML_EXFOLD_PP_PROTECT, Env:GGML_EXFOLD_PP_HEAD, Env:GGML_EXFOLD_PP_TAIL,
+    Env:GGML_EXFOLD_PP_CTRL, Env:GGML_EXFOLD_PP_SEAM, Env:GGML_EXFOLD_MIN_LAYER, Env:GGML_EXFOLD_MAX_LAYER,
     Env:GGML_EXFOLD_PP_MIN_LAYER, Env:GGML_EXFOLD_PP_MAX_LAYER -ErrorAction SilentlyContinue
 
 if ($UseBase) {
     $env:GGML_EXFOLD_BASE_PATH      = $BaseTable
     $env:GGML_EXFOLD_BASE           = "1"
     $env:GGML_EXFOLD_BASE_FILL      = "1"
-    $env:GGML_EXFOLD_BASE_DECAY     = "1.0"
+    $env:GGML_EXFOLD_BASE_DECAY     = if ($UserBaseDecay) { $UserBaseDecay } else { "1.0" }
+    $env:GGML_EXFOLD_BASE_MISS_PENALTY = if ($UserBaseMissP) { $UserBaseMissP } else { "0.35" }
+    $env:GGML_EXFOLD_BASE_MISS_FLOOR   = if ($UserBaseMissF) { $UserBaseMissF } else { "0.05" }
     $env:GGML_EXFOLD_BASE_ENERGY_TG = "0.97"
     $env:GGML_EXFOLD_BASE_MIN_M     = "8"
     $env:GGML_EXFOLD_D_TG           = "28"
-    $env:GGML_EXFOLD_BASE_ENERGY_PP = if ($Fast) { "0.50" } else { "0.72" }
+    # BASE v2 sensitivity-calibrated per-layer E_PP[40] + D_PP[40] (protects L6..19 core & 3.2x-sensitive QSA layers,
+    # compresses 55-95x less sensitive L20..39 back half while keeping Head32/Tail32/Ctrl exact)
+    $env:GGML_EXFOLD_BASE_ENERGY_PP = "0"
+    if ($Fast) {
+        $env:GGML_EXFOLD_BASE_ENERGY_PP_LAYERS = "1.00,0.85,0.52,0.68,0.52,0.52,0.72,0.82,0.72,0.72,0.72,0.82,0.52,0.52,0.52,0.65,0.52,0.52,0.52,0.65,0.30,0.30,0.30,0.42,0.30,0.30,0.30,0.42,0.22,0.22,0.22,0.30,0.22,0.22,0.16,0.22,0.16,0.16,0.16,0.22"
+        $env:GGML_EXFOLD_BASE_PP_D_LAYERS      = "0,0,0,0,0,0,0,0,0,0,0,0,96,96,96,128,96,96,96,128,64,64,64,96,64,64,64,96,48,48,48,48,48,48,32,32,32,32,32,32"
+        $env:GGML_EXFOLD_BASE_PP_MAX_K         = "6"
+        $env:GGML_PP_Q7_ACT                    = "1"
+    } else {
+        $env:GGML_EXFOLD_BASE_ENERGY_PP_LAYERS = "1.00,1.00,0.68,0.80,0.68,0.68,0.82,0.90,0.82,0.82,0.82,0.90,0.65,0.65,0.65,0.78,0.65,0.65,0.65,0.78,0.42,0.42,0.42,0.55,0.42,0.42,0.42,0.55,0.32,0.32,0.32,0.42,0.32,0.32,0.25,0.32,0.25,0.25,0.22,0.28"
+        $env:GGML_EXFOLD_BASE_PP_D_LAYERS      = "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,96,96,96,128,96,96,96,128,64,64,64,80,64,64,48,64,48,48,48,64"
+        $env:GGML_EXFOLD_BASE_PP_MAX_K         = "8"
+    }
     $env:GGML_EXFOLD_BASE_PP_MIN_K  = "1"
-    $env:GGML_EXFOLD_BASE_PP_MAX_K  = if ($Fast) { "6" } else { "8" }
-    $env:GGML_EXFOLD_BASE_PP_D      = if ($Fast) { "80" } else { "0" }
+    $env:GGML_EXFOLD_BASE_PP_D      = "0"
     $env:GGML_EXFOLD_BASE_PP_FOLD   = "0"
     $env:GGML_EXFOLD_PP_PROTECT     = "0"
     $env:GGML_EXFOLD_PP_HEAD        = "32"
@@ -201,13 +219,10 @@ if ($UseBase) {
     $env:GGML_EXFOLD_EXACT_T0       = "1"
     $env:GGML_EXFOLD_MIN_LAYER      = "4"
     $env:GGML_EXFOLD_MAX_LAYER      = "35"
-    $env:GGML_EXFOLD_PP_MIN_LAYER   = if ($Fast) { "1" } else { "2" }
-    $env:GGML_EXFOLD_PP_MAX_LAYER   = if ($Fast) { "38" } else { "37" }
     $env:GGML_EXFOLD_STATS          = "0"
-    if ($Fast) { $env:GGML_PP_Q7_ACT = "1" }
-    Write-Host ("Full BASE+B1 enabled (TG E=0.97 L4..35, PP E={0} k=1..{1} D={2} L{3}..{4} Head32/Tail32/Ctrl Q7={5}, table={6})" -f `
-        $env:GGML_EXFOLD_BASE_ENERGY_PP, $env:GGML_EXFOLD_BASE_PP_MAX_K, $env:GGML_EXFOLD_BASE_PP_D,
-        $env:GGML_EXFOLD_PP_MIN_LAYER, $env:GGML_EXFOLD_PP_MAX_LAYER, $env:GGML_PP_Q7_ACT, $BaseTable) -ForegroundColor Cyan
+    Write-Host ("BASE v2 enabled ({0}: per-layer E[40]+D[40] k=1..{1} Head32/Tail32/Ctrl Q7={2}, TG E=0.97 decay={3} missP={4} missF={5})" -f `
+        $(if ($Fast) { "V2_FAST" } else { "V2_BAL_D" }), $env:GGML_EXFOLD_BASE_PP_MAX_K, $env:GGML_PP_Q7_ACT,
+        $env:GGML_EXFOLD_BASE_DECAY, $env:GGML_EXFOLD_BASE_MISS_PENALTY, $env:GGML_EXFOLD_BASE_MISS_FLOOR) -ForegroundColor Cyan
 } elseif ($UseExFold) {
     $env:GGML_EXFOLD_PATH       = $ExFoldTable
     $env:GGML_EXFOLD_P_PP       = if ($Fast) { "3" } else { "4" }

@@ -60,6 +60,12 @@ void ggml_moe_early_read(
         const void * gate_data, size_t gate_bytes, size_t gate_stride,
         const void * down_data, size_t down_bytes, size_t down_stride, int e);
 
+// Batched OS working-set residency probe (1 = resident, 0 = not in working set).
+void ggml_moe_probe_residency(
+        const void * base_ptr, size_t stride, size_t raw_len,
+        const int  * active_exps, int n_active,
+        uint8_t    * is_resident_out);
+
 // Called ONCE per layer on ith == 0 BEFORE ggml_barrier inside ggml_compute_forward_moe_single_pass.
 // Publishes the session & ordered task list keyed by sync_key (params->shared) so all threads can read
 // them after ggml_barrier via ggml_moe_dio_get_layer().

@@ -88,6 +88,24 @@ Replacing per-ubatch `PP_PROTECT=16` with absolute-position **Head (`GGML_EXFOLD
 | **NEW `-Base` (B1 Balanced)** | **`94.12` / `103.84`** | **`95.26` / `97.26`** | **`97.53 t/s` (+25.2%)** | **`20.38` / `19.19` / `17.94`** | **`18.97 t/s` (+4.5%)** | `876.1 MiB` | **Pass** |
 | **NEW `-Base -Fast` (B1 Fast)** | **`105.75` / `117.73`** | **`106.46` / `114.80`** | **`110.90 t/s` (+42.4%)** | **`19.32` / `20.25` / `18.45`** | **`19.57 t/s` (+7.9%)** | `875.4 MiB` | **Pass** |
 
+### E. BASE v2: Sensitivity-Calibrated Per-Layer `E_PP[40]` + `D_PP[40]`, Pre-`ffn_shexp` Early-Load Overlap & Residency-Aware TG (`P3_RES_ONLY`)
+1. **Restored Pre-`ffn_shexp` Early-Load Overlap (`56fbfb07`):** Hoisted `ggml_exfold_apply()` + `ggml_moe_early_load_prepare_t0()` into fused `SUM_ROWS+DIV` (`iqk_sumrows_div`) / `DIV` right before `ffn_shexp` (`0-ULP` identical to late `MOE_FUSED_UP_GATE` application; verified identical SHA-256 on 2K & 14K prompts; flipped `EARLY_LOAD=3` from `-2.8%` behind `mode=2` to `+1.6%` ahead on 14K `-Base` TG, `+12.4%` vs `mode=0`).
+2. **Per-Layer Prefill Sensitivity Map (`build_qwen4exp.cpp`, 2,048 PP + 48 teacher-forced exact `n_probs=256`, `E=0.45`):**
+   - **95× depth sensitivity gradient (reverse of TG):** `L6..11` (`0.01048 KL/L`) and `L0..1` (`0.00485 KL/L`) + `L12..19` (`0.00359 KL/L`) form the representation core, while `L28..33` (`0.00038`), `L34..37` (`0.00019`, `48/48` Top-1), and `L38..39` (`0.00011`, `48/48` Top-1) are `27×–95×` less sensitive during prefill when `Tail32` protects prediction tokens.
+   - **QSA vs. DeltaNet asymmetry (`3.22×`):** Matched 7-layer `QSA_MID7` (`7,11,15,19,23,27,31`) showed `0.00483 KL/L` vs. adjacent `DN_MID7` (`6,10,14,18,22,26,30`) `0.00150 KL/L`.
+3. **Joint Per-Layer `E_PP[40]` + `D_PP[40]` Schedules (`GGML_EXFOLD_BASE_ENERGY_PP_LAYERS` / `GGML_EXFOLD_BASE_PP_D_LAYERS`):**
+
+| Config (`Head32/Tail32/Ctrl`, 2K C++ + 2.2K 3-Needle) | Code PP | QA PP | `avgK` | Top-1 (48) | **MeanKL** | p95KL | **ΔPPL** | 3-Needle |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `REF_B1_BAL72` *(old `-Base`)* | 73.93 | 64.10 | 3.40 | 46/48 (95.8%) | 0.0262 | 0.1007 | +2.00% | 3/3 |
+| **`V2_BAL_D`** *(new `-Base`, `Q7=0`)* | **74.60** | **79.02** *(+23%)* | **2.77** | **46/48 (95.8%)** | **`0.0196`** *(-25%)* | 0.1420 | +3.03% | **3/3** |
+| `REF_B1_FAST50` *(old `-Base -Fast`)* | 85.33 | 86.10 | 2.05 | 45/48 (93.8%) | 0.0456 | 0.2389 | +9.75% | 3/3 |
+| **`V2_FAST`** *(new `-Base -Fast`, `Q7=1`)* | **83.26** | **87.51** | **2.20** | **46/48 (95.8%)** | **`0.0318`** *(-30%)* | **0.2024** | **`+3.08%`** *(3.2× better)* | **3/3** |
+
+   - Real `run_laptop.ps1` 14,035-token sparse-QSA PP jumped **`78.16 → 87.20–89.65 t/s` (`+11.6–14.7%`)** over old B1 `-Base` even under active browser load.
+4. **Residency-Aware TG (`P3_RES_ONLY`: `decay=1.00, missP=0.35, missF=0.05`, default on 16 GB laptop `-Base`):**
+   - Audited over `32 × nt=6` held-out C++ waves (`t=5` worst-case draft, `-c 32768`, Exact PP): **`P3_RES_ONLY` beat `P3_OFF`** on Top-1 (**`32/32 = 100.0%`** vs `30/32 = 93.8%`), MeanKL (**`0.0213`** vs `0.0255`, `-16%`), and p95KL (**`0.0886`** vs `0.0990`), while staying **0-ULP identical** whenever all experts are resident. Positional decay `< 1.0` (`0.85`/`0.80`) was rejected because it nearly tripled `t=5` tail `p95KL` (`0.0886 → 0.2471/0.3181`).
+
 ---
 
 ## 3. Rejected / Archived Research Notes (Do Not Re-Implement)
