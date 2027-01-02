@@ -98,7 +98,8 @@ def load_replacements(dump_dir):
             line = line.strip()
             if not line:
                 continue
-            name, ttype_s, nbytes_s = line.split()
+            parts = line.split()
+            name, ttype_s, nbytes_s = parts[0], parts[1], parts[2]
             ttype = int(ttype_s)
             nbytes = int(nbytes_s)
             bin_path = os.path.join(dump_dir, f"{name}.bin")
@@ -201,6 +202,7 @@ def main():
     ap.add_argument("--dst-dir", required=True, help="Output directory for optimized GGUF (must differ from src dir)")
     ap.add_argument("--freq-csv", default="", help="Optional expert_freq.csv for lossless Zipfian expert permutation")
     ap.add_argument("--blk40-dump-dir", default="", help="Optional dump dir containing blk.40 IQ2_K_R4 .bin + meta.txt")
+    ap.add_argument("--dense-diet-dir", default="", help="Optional dump dir from GGML_DUMP_DENSE_DIET_DIR (.bin + meta.txt)")
     ap.add_argument("--no-patha", action="store_true", help="Disable Path A (117 F32/BF16 -> Q8_0_R8) for 100%% bit-exact target")
     ap.add_argument("--expert-pack", action="store_true", help="SSD-LLaMA Contiguous Expert-Pack: interleave [up|gate|down] per expert into 4 KiB-aligned blk.L.ffn_exps_pack (+0%% disk, 1 sequential read instead of 3!)")
     ap.add_argument("--copy-shard2", action="store_true", help="Copy Shard 2 instead of creating a symlink")
@@ -215,10 +217,14 @@ def main():
     t0 = time.time()
     perms = load_perms(args.freq_csv) if args.freq_csv else {}
     repl = load_replacements(args.blk40_dump_dir) if args.blk40_dump_dir else {}
+    if args.dense_diet_dir:
+        diet_repl = load_replacements(args.dense_diet_dir)
+        repl.update(diet_repl)
+        print(f"Loaded {len(diet_repl)} dense-diet replacement tensors from {args.dense_diet_dir}")
     if perms:
         print(f"Loaded Zipfian permutations for {len(perms)} layers from {args.freq_csv}")
-    if repl:
-        print(f"Loaded {len(repl)} blk.40 replacement tensors from {args.blk40_dump_dir}")
+    if args.blk40_dump_dir:
+        print(f"Loaded blk.40 replacement tensors from {args.blk40_dump_dir}")
 
     kv_header_bytes, align, old_data_start, tensors = parse_gguf(src_gguf)
     old_size = os.path.getsize(src_gguf)
@@ -314,6 +320,8 @@ def main():
             name, name_bytes, dims, _, _ = tensors[ref]
             tt = new_tt[ref]
             nb = new_nb[ref]
+            if name.endswith(".ffn_exps_pack.weight"):
+                cur_off = align_up(new_data_start + cur_off, 4096) - new_data_start
             off = cur_off
         elif kind == "pack":
             _, _, _, _, _, _, _, _, _, _, _, _, _, _, stride = pack_layers[ref]
@@ -350,15 +358,19 @@ def main():
     # Link/copy Shard 2 if present
     src_sh2 = src_gguf.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
     if src_sh2 != src_gguf and os.path.exists(src_sh2):
+        src_sh2_real = os.path.realpath(src_sh2)
         dst_sh2 = os.path.join(dst_dir, os.path.basename(src_sh2))
         if not os.path.exists(dst_sh2):
             if args.copy_shard2:
-                shutil.copy2(src_sh2, dst_sh2)
+                shutil.copy2(src_sh2_real, dst_sh2)
             else:
                 try:
-                    os.symlink(src_sh2, dst_sh2)
+                    os.symlink(src_sh2_real, dst_sh2)
                 except OSError:
-                    shutil.copy2(src_sh2, dst_sh2)
+                    try:
+                        os.link(src_sh2_real, dst_sh2)
+                    except OSError:
+                        shutil.copy2(src_sh2_real, dst_sh2)
 
     CHUNK = 16 * 1024 * 1024
     n_perm = 0

@@ -3954,6 +3954,187 @@ static void llm_requantize_mtp_experts(llama_model & model) {
     }
 }
 
+// Track B2: opt-in load-time dense-spine requantization for sensitivity auditing & GGUF baking.
+// Format: GGML_DENSE_DIET="output:q4_k_r4,shexp:iq4_xs_r8,hc_up:q4_k_r4,hc_down:q4_k_r4,attn_q56:iq4_xs_r8"
+static void llm_requantize_dense_diet(llama_model & model) {
+    const char * spec = std::getenv("GGML_DENSE_DIET");
+    if (!spec || spec[0] == '\0' || std::strcmp(spec, "0") == 0) {
+        return;
+    }
+    auto parse_type = [](const std::string & s) -> ggml_type {
+        if (s == "q4_k_r4")   return GGML_TYPE_Q4_K_R4;
+        if (s == "q5_k_r4")   return GGML_TYPE_Q5_K_R4;
+        if (s == "iq4_xs_r8") return GGML_TYPE_IQ4_XS_R8;
+        if (s == "iq4_k_r4")  return GGML_TYPE_IQ4_K_R4;
+        if (s == "iq3_k_r4")  return GGML_TYPE_IQ3_K_R4;
+        if (s == "q3_k_r4")   return GGML_TYPE_Q3_K_R4;
+        if (s == "q4_0_r8")   return GGML_TYPE_Q4_0_R8;
+        return GGML_TYPE_COUNT;
+    };
+
+    std::vector<std::pair<std::string, ggml_type>> rules;
+    {
+        std::string all(spec);
+        size_t pos = 0;
+        while (pos < all.size()) {
+            size_t comma = all.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? all.substr(pos) : all.substr(pos, comma - pos);
+            pos = (comma == std::string::npos) ? all.size() : (comma + 1);
+            size_t colon = tok.find(':');
+            if (colon == std::string::npos) continue;
+            std::string grp = tok.substr(0, colon);
+            ggml_type nt = parse_type(tok.substr(colon + 1));
+            if (nt == GGML_TYPE_COUNT) {
+                LLAMA_LOG_WARN("%s: unknown target type in rule '%s'\n", __func__, tok.c_str());
+                continue;
+            }
+            rules.emplace_back(grp, nt);
+        }
+    }
+    if (rules.empty()) return;
+
+    const int il_mtp = (model.hparams.nextn_predict_layers > 0)
+        ? (int)(model.hparams.n_layer - model.hparams.nextn_predict_layers)
+        : (int)model.hparams.n_layer;
+
+    auto match_rule = [&](const ggml_tensor * t) -> ggml_type {
+        const std::string nm(t->name);
+        if (nm.rfind("blk.", 0) == 0) {
+            const int il = std::atoi(nm.c_str() + 4);
+            if (il >= il_mtp) return GGML_TYPE_COUNT; // keep MTP blk.40 untouched
+        }
+        for (const auto & [grp, nt] : rules) {
+            if (grp == "output" && nm == "output.weight") return nt;
+            if (grp == "shexp" && (nm.find(".ffn_up_shexp.weight") != std::string::npos ||
+                                   nm.find(".ffn_gate_shexp.weight") != std::string::npos ||
+                                   nm.find(".ffn_down_shexp.weight") != std::string::npos)) return nt;
+            if (grp == "hc_up" && (nm.find(".hc_attn_up.weight") != std::string::npos ||
+                                   nm.find(".hc_ffn_up.weight") != std::string::npos)) return nt;
+            if (grp == "hc_down" && (nm.find(".hc_attn_down_inject.weight") != std::string::npos ||
+                                     nm.find(".hc_ffn_down_inject.weight") != std::string::npos)) return nt;
+            const bool is_attn_proj = (nm.find(".attn_qkv_gate.weight") != std::string::npos ||
+                                       nm.find(".ssm_out.weight") != std::string::npos ||
+                                       nm.find(".attn_q.weight") != std::string::npos ||
+                                       nm.find(".attn_output.weight") != std::string::npos);
+            if (grp == "attn_q56" && is_attn_proj &&
+                (t->type == GGML_TYPE_Q5_K_R4 || t->type == GGML_TYPE_Q6_K_R4)) return nt;
+            if (grp == "attn_all" && is_attn_proj) return nt;
+        }
+        return GGML_TYPE_COUNT;
+    };
+
+    const int nthread = std::max<int>(1, (int) std::thread::hardware_concurrency() / 2);
+    const char * dump_dir = std::getenv("GGML_DUMP_DENSE_DIET_DIR");
+    size_t total_orig = 0, total_new = 0;
+    int n_converted = 0;
+
+    for (auto & it : model.tensors_by_name) {
+        ggml_tensor * t = it.second;
+        if (!t || !t->data || !t->buffer || t->view_src != nullptr || !ggml_backend_buffer_is_host(t->buffer)) continue;
+        ggml_type new_type = match_rule(t);
+        if (new_type == GGML_TYPE_COUNT || t->type == new_type) continue;
+
+        auto [other_type, n_interleaved] = interleaved_properties(new_type);
+        if (t->ne[1] % n_interleaved != 0) continue;
+        const size_t old_row_size = t->nb[1];
+        const size_t new_row_size = ggml_row_size(new_type, t->ne[0]);
+        const size_t nbytes_orig  = ggml_nbytes(t);
+        const size_t nbytes_new   = new_row_size * (size_t) t->ne[1] * (size_t) t->ne[2] * (size_t) t->ne[3];
+        if (nbytes_new >= nbytes_orig) continue;
+
+        // Verify all view children align cleanly with n_interleaved
+        std::vector<ggml_tensor *> views;
+        bool views_ok = true;
+        for (ggml_context * c : model.ctxs) {
+            for (ggml_tensor * v = ggml_get_first_tensor(c); v != nullptr; v = ggml_get_next_tensor(c, v)) {
+                if (v->view_src == t) {
+                    const size_t row_off = old_row_size ? (v->view_offs / old_row_size) : 0;
+                    if (v->ne[1] % n_interleaved != 0 || (row_off % (size_t)n_interleaved) != 0) {
+                        views_ok = false;
+                        break;
+                    }
+                    views.push_back(v);
+                }
+            }
+            if (!views_ok) break;
+        }
+        if (!views_ok) continue;
+
+        ggml_quantize_init(other_type);
+        ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), nbytes_new);
+        if (!new_buf) continue;
+        model.bufs.push_back(new_buf);
+        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        char * new_data = (char *) ggml_backend_buffer_get_base(new_buf);
+
+        auto [orig_other_type, orig_interleaved] = interleaved_properties(t->type);
+        (void) orig_other_type;
+        const int max_interleaved = std::max(n_interleaved, orig_interleaved);
+
+        auto compute = [t, new_data, nthread, new_type, max_interleaved](int ith) {
+            std::vector<float> work((size_t) t->ne[0] * (size_t) max_interleaved);
+            auto tt_orig = ggml_internal_get_type_traits(t->type);
+            auto tt_new  = ggml_internal_get_type_traits(new_type);
+            iqk_quantize_any(int(t->type), int(new_type),
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                    t->nb[0], t->nb[1], t->nb[2], t->nb[3],
+                    t->data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
+        };
+        std::vector<std::thread> workers(nthread - 1);
+        for (int th = 0; th < nthread - 1; ++th) workers[th] = std::thread(compute, th);
+        compute(nthread - 1);
+        for (auto & w : workers) w.join();
+
+        auto tt_new = ggml_internal_get_type_traits(new_type);
+        t->type   = new_type;
+        t->nb[0]  = tt_new.type_size;
+        t->nb[1]  = new_row_size;
+        t->nb[2]  = t->nb[1] * t->ne[1];
+        t->nb[3]  = t->nb[2] * t->ne[2];
+        t->buffer = new_buf;
+        t->data   = new_data;
+
+        for (ggml_tensor * v : views) {
+            const size_t row_off = old_row_size ? (v->view_offs / old_row_size) : 0;
+            v->type      = new_type;
+            v->nb[0]     = tt_new.type_size;
+            v->nb[1]     = new_row_size;
+            v->nb[2]     = v->nb[1] * v->ne[1];
+            v->nb[3]     = v->nb[2] * v->ne[2];
+            v->view_offs = row_off * new_row_size;
+            v->buffer    = new_buf;
+            v->data      = new_data + v->view_offs;
+        }
+
+        total_orig += nbytes_orig;
+        total_new  += nbytes_new;
+        ++n_converted;
+
+        if (dump_dir && dump_dir[0] != '\0') {
+            std::string bin_path = std::string(dump_dir) + "/" + std::string(t->name) + ".bin";
+            if (FILE * fp = std::fopen(bin_path.c_str(), "wb")) {
+                std::fwrite(new_data, 1, nbytes_new, fp);
+                std::fclose(fp);
+            }
+            std::string meta_path = std::string(dump_dir) + "/meta.txt";
+            if (FILE * fm = std::fopen(meta_path.c_str(), "a")) {
+                std::fprintf(fm, "%s %d %zu %lld %lld\n", t->name, (int)new_type, nbytes_new, (long long)t->ne[0], (long long)t->ne[1]);
+                std::fclose(fm);
+            }
+        }
+    }
+
+    if (n_converted > 0) {
+        LLAMA_LOG_INFO("====== Dense Diet (%s): requantized %d tensors: %.2f MiB -> %.2f MiB (saved %.2f MiB/step)\n",
+                spec, n_converted, total_orig / 1048576.0, total_new / 1048576.0, (total_orig - total_new) / 1048576.0);
+        if (const char * exit_env = std::getenv("GGML_DUMP_DENSE_DIET_EXIT"); exit_env && std::strcmp(exit_env, "1") == 0) {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::exit(0);
+        }
+    }
+}
+
 // Compute the combined wkv_b tensor of one layer from the current wk_b/wv_b
 // tensor data, on the CPU. Non-host source tensors are staged through
 // wk_buffer/wv_buffer; intermediate and final results live in tmp_buffer, so
@@ -6523,6 +6704,7 @@ static bool llm_load_tensors(
     }
     if (!dry_run && model.arch == LLM_ARCH_QWEN4EXP) {
         llm_requantize_mtp_experts(model);
+        llm_requantize_dense_diet(model);
     }
     if (const auto & nt_dim0_tensors = cth->get_nt_dim0_tensors(); !dry_run && !nt_dim0_tensors.empty()) {
         llm_process_nt_dim0_tensors(model, nt_dim0_tensors);
